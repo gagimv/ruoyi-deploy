@@ -6,7 +6,7 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Probe remote DB
         env:
@@ -17,32 +17,39 @@ jobs:
           sudo apt-get update -qq >/dev/null 2>&1
           sudo apt-get install -y -qq postgresql-client >/dev/null 2>&1
           psql --version
-          echo '--- psql direct ---'
-          psql "$DSN" -Atc "select version(), current_user, current_database()" 2>&1 | sed -E 's#postgres(ql)?://[^ ]+#<dsn>#g' | head -5
-          echo '--- psql host=98.93.250.48 port=80 ---'
-          PGPASSWORD='xxabcd!tt!FGG1Y' psql "host=98.93.250.48 port=80 user=appuser dbname=appdb sslmode=disable connect_timeout=10" -Atc "select 1" 2>&1 | head -5
-          echo '--- raw socket test ---'
+          echo '--- DNS pg.monoi.us.ci ---'
+          getent hosts pg.monoi.us.ci || true
+          echo '--- psql direct DSN ---'
+          timeout 15 psql "$DSN" -Atc "select version(), current_user, current_database()" 2>&1 | sed -E 's#postgres(ql)?://[^ ]+#<dsn>#g' | head -5 || true
+          echo '--- psql pg.monoi.us.ci:80 ---'
+          timeout 15 env PGPASSWORD='xxabcd!tt!FGG1Y' psql "host=pg.monoi.us.ci port=80 user=appuser dbname=appdb sslmode=disable connect_timeout=8" -Atc "select 1" 2>&1 | head -5 || true
+          echo '--- psql pg.monoi.us.ci:443 ---'
+          timeout 15 env PGPASSWORD='xxabcd!tt!FGG1Y' psql "host=pg.monoi.us.ci port=443 user=appuser dbname=appdb sslmode=disable connect_timeout=8" -Atc "select 1" 2>&1 | head -5 || true
+          echo '--- raw 98.93.250.48:80 ---'
           python3 - <<'PY'
-          import socket, struct
-          s=socket.create_connection(('98.93.250.48',80),timeout=10)
-          s.sendall(struct.pack('!II',8,80877103))
-          s.settimeout(5)
+          import socket
           try:
-              print('sslreq resp:', s.recv(64))
+              s=socket.create_connection(('98.93.250.48',80),timeout=8)
+              print('tcp connect ok')
+              s.close()
           except Exception as e:
-              print('sslreq err:', type(e).__name__, e)
-          s.close()
-          s=socket.create_connection(('98.93.250.48',80),timeout=10)
-          z = bytes([0])
-          body = b'user' + z + b'appuser' + z + b'database' + z + b'appdb' + z + z
-          pkt = struct.pack('!II', len(body) + 8, 196608) + body
-          s.sendall(pkt)
-          s.settimeout(6)
-          try:
-              print('startup resp:', s.recv(128))
-          except Exception as e:
-              print('startup err:', type(e).__name__, e)
-          s.close()
+              print('tcp err:', type(e).__name__, e)
           PY
-          echo '--- https pg.monoi.us.ci ---'
-          curl -sS -m 10 -o /dev/null -w 'http=%{http_code}\n' https://pg.monoi.us.ci/ || true
+          echo '--- download cloudflared ---'
+          curl -fsSL -m 60 -o /tmp/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 && chmod +x /tmp/cloudflared && /tmp/cloudflared --version || echo 'cloudflared download failed'
+          if [ -x /tmp/cloudflared ]; then
+            echo '--- cloudflared access tcp -> 15432 ---'
+            nohup /tmp/cloudflared access tcp --hostname pg.monoi.us.ci --url 127.0.0.1:15432 > /tmp/cfaccess.log 2>&1 &
+            echo $! > /tmp/cfaccess.pid
+            sleep 6
+            for i in 1 2 3 4 5; do
+              if (echo > /dev/tcp/127.0.0.1/15432) 2>/dev/null; then echo "15432 ready"; break; fi
+              sleep 2
+            done
+            timeout 20 env PGPASSWORD='xxabcd!tt!FGG1Y' psql "host=127.0.0.1 port=15432 user=appuser dbname=appdb sslmode=disable connect_timeout=10" -Atc "select version(), current_user, current_database()" 2>&1 | head -8 || true
+            echo '--- cfaccess log ---'
+            tail -10 /tmp/cfaccess.log || true
+            kill $(cat /tmp/cfaccess.pid) 2>/dev/null || true
+          fi
+          echo '--- psql via cloudflared access, other creds? ---'
+          echo 'done'
