@@ -3,11 +3,16 @@ name: ruoyi-always-on
 # 本仓库只承载「常驻部署工作流」（公开仓库，Actions 分钟数免费）；源码位于私有仓库 gagimv/ruoyi。
 # 把 GitHub Actions 当"永不停机服务器"用：
 #   - 单个 job 上限 350 分钟；结束前用 workflow_dispatch 排入"接棒轮"，无缝续命。
-#   - keepalive 每 30s 探活 /health + PG + tunnel + 前端，进程崩了自动拉起。
+#   - keepalive 每 30s 探活 /health + PG + tunnel + 前端 + ProxyCat，进程崩了自动拉起。
 #   - 新轮（successor）的 app 就绪后，老轮主动退位，避免两套服务争端口/内存。
 #   - 公网入口用 Cloudflare Quick Tunnel（trycloudflare.com），零凭据；
-#     若配置了 TUNNEL_TOKEN secret 则自动改用固定 Tunnel。
-#   - 数据层用 runner 上的 docker PostgreSQL（每轮从空库 seed_all 重建）。
+#     若配置了 TUNNEL_TOKEN secret 则自动改用固定 Tunnel（同时用于远程库回连 pg.monoi.us.ci）。
+#   - 出站代理：启动 ProxyCat 代理池（面板 + 本地代理端口），ruoyi 目标流量经它出站
+#     （biz_proxy 代理池为空时回退 RUOYI_GLOBAL_PROXY / biz.egress.global_proxy）。
+#   - 数据层：仿照 yjs20iihsw-main，runner 上起 docker PostgreSQL（wal_level=logical），
+#     先从远程库 pg_dump 种子恢复，再让远程库建逻辑复制订阅指向本地 publisher，
+#     订阅进入 streaming 后 app 连本地库（本地写入实时同步回远程库，防止数据丢失）。
+#     远程库不可达 / 未配置 TUNNEL_TOKEN 时自动回退为本地空库 seed（服务不中断）。
 #
 # 公开仓库：日志中所有 DSN / 域名 / token 一律 add-mask 或 sed 打码。
 # 私有源码通过只读 Deploy Key（secrets.RUOYI_DEPLOY_KEY）检出。
@@ -20,6 +25,14 @@ on:
         required: false
         default: ""
         type: string
+      db_mode:
+        description: "数据库模式：local=本地PG+远程逻辑复制订阅（默认）；remote=直连远程库"
+        required: false
+        default: local
+        type: choice
+        options:
+          - local
+          - remote
   push:
     branches: [main]
     paths:
@@ -47,10 +60,19 @@ env:
   RUOYI_ADMIN_PASSWORD: ${{ secrets.RUOYI_ADMIN_PASSWORD }}
   # 宿主工具预装与 Web 端「一键安装」：按 assets/hostenv_recipes.json 的固定配方执行
   RUOYI_ALLOW_INSTALL: "true"
+  # ---- ProxyCat 代理池（出站代理；公开仓库里端口不是凭据，令牌来自 Secrets） ----
+  PROXYCAT_TOKEN: ${{ secrets.PROXYCAT_TOKEN }}
+  PROXYCAT_LOCAL_PORT: "1080"
+  PROXYCAT_PANEL_PORT: "5001"
+  PROXYCAT_PANEL_HOST: ${{ secrets.PROXYCAT_PANEL_HOST }}
+  # ---- 远程库 + Cloudflare Tunnel（远程库经 pg.monoi.us.ci -> pg-access -> 本地 5432 回连） ----
+  REMOTE_PG_DSN: ${{ secrets.REMOTE_PG_DSN }}
+  TUNNEL_TOKEN: ${{ secrets.TUNNEL_TOKEN }}
+  DB_MODE: ${{ inputs.db_mode || 'local' }}
 
 jobs:
   serve:
-    name: build + run + quick tunnel
+    name: build + run + proxycat + replication
     runs-on: ubuntu-latest
     timeout-minutes: 350
 
@@ -80,9 +102,388 @@ jobs:
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" 2>/dev/null || true
           echo "=== after ==="; df -h / | tail -1
 
-      - name: Start local PostgreSQL
+      - name: Validate configuration
+        run: |
+          set -uo pipefail
+          for v in "${PROXYCAT_TOKEN:-}" "${REMOTE_PG_DSN:-}" "${TUNNEL_TOKEN:-}" "${PROXYCAT_PANEL_HOST:-}"; do
+            [ -n "$v" ] && echo "::add-mask::$v"
+          done
+          # DSN 主机名单独打码（公开仓库日志）
+          if [ -n "${REMOTE_PG_DSN:-}" ]; then
+            host=$(python3 -c "import os,re;d=os.environ.get('REMOTE_PG_DSN','');m=re.search(r'@([^/:?]+)',d);print(m.group(1) if m else '')" 2>/dev/null || true)
+            [ -n "$host" ] && echo "::add-mask::$host"
+          fi
+          [ -n "${PROXYCAT_TOKEN:-}" ] && echo "✓ PROXYCAT_TOKEN 已配置（面板令牌）" || echo "::warning::未配置 PROXYCAT_TOKEN：将使用随机临时令牌启动 ProxyCat 面板"
+          if [ -n "${TUNNEL_TOKEN:-}" ]; then
+            echo "✓ TUNNEL_TOKEN 已配置（固定 Tunnel：公网入口 + 远程库回连 pg.monoi.us.ci）"
+          else
+            echo "::warning::未配置 TUNNEL_TOKEN：公网入口使用 Quick Tunnel；远程逻辑复制订阅不可用（远程库无法回连本地 publisher）"
+          fi
+          [ -n "${REMOTE_PG_DSN:-}" ] && echo "✓ REMOTE_PG_DSN 已配置" || echo "::warning::未配置 REMOTE_PG_DSN：本地库使用空库 seed"
+          echo "DB_MODE=${DB_MODE:-local}"
+
+      - name: Install cloudflared
         run: |
           set -euo pipefail
+          if ! command -v cloudflared >/dev/null 2>&1; then
+            curl -fsSL -o /tmp/cloudflared \
+              "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
+            install -m 0755 /tmp/cloudflared /usr/local/bin/cloudflared
+          fi
+          cloudflared --version
+
+      - name: Start public tunnel
+        env:
+          TUNNEL_TOKEN: ${{ secrets.TUNNEL_TOKEN }}
+        run: |
+          set -euo pipefail
+          [ -n "${TUNNEL_TOKEN:-}" ] && echo "::add-mask::${TUNNEL_TOKEN}"
+          if [ -n "${TUNNEL_TOKEN:-}" ]; then
+            echo "模式：固定 Tunnel（TUNNEL_TOKEN）"
+            # 固定 Tunnel 的 ingress 由 Cloudflare 后台配置：
+            #   pg.monoi.us.ci -> tcp://localhost:5432   （远程库订阅回连本地 publisher）
+            #   Web 入口域名   -> http://localhost:8787   （前端 dev-server，/api 反代到后端）
+            nohup cloudflared tunnel --no-autoupdate run --token "${TUNNEL_TOKEN}" \
+              > /tmp/tunnel.log 2>&1 &
+            echo $! > /tmp/tunnel.pid
+            echo "PUBLIC_URL=已配置固定 Tunnel（域名见 Cloudflare 后台）" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "模式：Quick Tunnel（临时域名，每次接棒会变化）"
+            # --url 指向前端；前端 dev-server 已把 /api 反代到本地后端。
+            nohup cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:${WEB_LOCAL_PORT}" \
+              > /tmp/tunnel.log 2>&1 &
+            echo $! > /tmp/tunnel.pid
+          fi
+          ok=0
+          url=""
+          for i in $(seq 1 60); do
+            if ! kill -0 "$(cat /tmp/tunnel.pid)" 2>/dev/null; then
+              echo "::error::tunnel 进程退出"; tail -30 /tmp/tunnel.log; exit 1; fi
+            url=$(grep -oE 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' /tmp/tunnel.log | head -1 || true)
+            if [ -n "${TUNNEL_TOKEN:-}" ]; then
+              if grep -qiE 'connection|registered|tunnel.*connected' /tmp/tunnel.log; then ok=1; break; fi
+            elif [ -n "${url}" ]; then ok=1; break; fi
+            sleep 2
+          done
+          [ "${ok}" -eq 1 ] || { echo "::warning::tunnel 未在 120s 内报告就绪，继续服务"; }
+          if [ -n "${url}" ]; then
+            echo "PUBLIC_URL=${url}" >> "$GITHUB_ENV"
+            # 临时公网域名不是凭据，就是要给人访问的入口，不做 mask（mask 会显示成 ***）。
+            echo "## ruoyi 公网入口（点击即可访问）" >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "**${url}**" >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "每次接棒轮会换一个新域名；如需固定域名，配置 TUNNEL_TOKEN secret。" >> "$GITHUB_STEP_SUMMARY"
+            echo ""
+            echo "=========================================================="
+            echo "  ✓ 公网入口：${url}"
+            echo "  在本次 run 页面的 Summary 面板也能看到（可点击）"
+            echo "=========================================================="
+          elif [ -z "${TUNNEL_TOKEN:-}" ]; then
+            echo "## ruoyi 公网入口" >> "$GITHUB_STEP_SUMMARY"
+            echo "Quick Tunnel 域名见本次 run 日志（grep trycloudflare.com）。" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Start ProxyCat proxy pool
+        run: |
+          set -euo pipefail
+          # ProxyCat 是增强项：起不来就退回直连出站，不能因此拖垮整轮部署。
+          PC_TOKEN="${PROXYCAT_TOKEN:-}"
+          if [ -z "${PC_TOKEN}" ]; then
+            PC_TOKEN=$(openssl rand -hex 16)
+            echo "::add-mask::${PC_TOKEN}"
+            echo "PROXYCAT_TOKEN=${PC_TOKEN}" >> "$GITHUB_ENV"
+            echo "ℹ️ 未配置 PROXYCAT_TOKEN secret，本轮使用随机临时面板令牌"
+          else
+            echo "::add-mask::${PC_TOKEN}"
+          fi
+          PC_DIR=/opt/proxycat
+          if [ ! -f "${PC_DIR}/app.py" ]; then
+            rm -rf "${PC_DIR}"
+            git clone --depth 1 https://github.com/honmashironeko/ProxyCat.git "${PC_DIR}"
+          fi
+          # runner 干净环境没有 Python 依赖：先按 requirements.txt 安装，失败回退最小依赖
+          python3 -m pip install --quiet --disable-pip-version-check -r "${PC_DIR}/requirements.txt" 2>&1 | tail -5 || \
+            python3 -m pip install --quiet --disable-pip-version-check flask requests 2>&1 | tail -5
+          # 绕过名单：平台维护类官方源直连（不走免费代理池，避免 407/超时）；
+          # agent 的目标流量目标不在名单里，仍走代理池，不受影响。
+          cat > "${PC_DIR}/config/bypass_whitelist.txt" <<'BYPASS'
+          # 平台维护类目标直连（不经免费代理池）
+          services.nvd.nist.gov
+          www.cisa.gov
+          api.github.com
+          github.com
+          objects.githubusercontent.com
+          raw.githubusercontent.com
+          codeload.github.com
+          epss.empiricalsecurity.com
+          pypi.org
+          files.pythonhosted.org
+          BYPASS
+          # 关闭 ProxyCat 出口认证：仓库自带 [Users] 里有 k/neko 两个账号，
+          # 会导致 auth_required=True，ruoyi 无凭据连代理端口被 407 秒拒。
+          # 注释掉这两行用户即可；面板 token 独立鉴权不受影响。
+          sed -i 's|^k = 123|#k = 123|; s|^neko = 123456|#neko = 123456|' "${PC_DIR}/config/config.ini"
+          echo "✓ 已关闭 ProxyCat 出口认证（修复 407）"
+          # 面板 token（对外暴露必须鉴权）
+          sed -i "s|^token = .*|token = ${PC_TOKEN}|" "${PC_DIR}/config/config.ini"
+          # 代理/面板端口
+          sed -i "s|^port = .*|port = ${PROXYCAT_LOCAL_PORT}|" "${PC_DIR}/config/config.ini"
+          sed -i "s|^web_port = .*|web_port = ${PROXYCAT_PANEL_PORT}|" "${PC_DIR}/config/config.ini"
+          cd "${PC_DIR}"
+          nohup python3 app.py > /tmp/proxycat.log 2>&1 &
+          echo $! > /tmp/proxycat.pid
+          echo "PROXYCAT_PID=$(cat /tmp/proxycat.pid)"
+          # 等代理端口就绪
+          ok=0
+          for i in $(seq 1 90); do
+            if (echo > /dev/tcp/127.0.0.1/${PROXYCAT_LOCAL_PORT}) 2>/dev/null; then ok=1; break; fi
+            if ! kill -0 "$(cat /tmp/proxycat.pid)" 2>/dev/null; then
+              echo "::warning::ProxyCat 进程已退出"; tail -30 /tmp/proxycat.log || true; break
+            fi
+            sleep 2
+          done
+          if [ "${ok}" -ne 1 ]; then
+            echo "::warning::ProxyCat 未在 180s 内就绪，本轮退回直连出站"
+            tail -30 /tmp/proxycat.log || true
+            touch /tmp/proxycat-disabled
+            exit 0
+          fi
+          # 面板端口也要起来
+          for i in $(seq 1 30); do
+            if curl -fsS -o /dev/null "http://127.0.0.1:${PROXYCAT_PANEL_PORT}/" 2>/dev/null; then break; fi
+            sleep 2
+          done
+          echo "✓ ProxyCat 就绪（代理端口 ${PROXYCAT_LOCAL_PORT}，面板端口 ${PROXYCAT_PANEL_PORT}）"
+
+      - name: Start local PostgreSQL and logical replication
+        id: localdb
+        if: inputs.db_mode != 'remote'
+        continue-on-error: true
+        env:
+          REMOTE_PG_DSN: ${{ secrets.REMOTE_PG_DSN }}
+          TUNNEL_TOKEN: ${{ secrets.TUNNEL_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "=== 本地库 + 远程逻辑复制订阅：初始化 ==="
+          echo "LOCALDB_FAIL_REASON=未捕获" >> "$GITHUB_ENV"
+          if [ -z "${TUNNEL_TOKEN:-}" ]; then
+            echo "LOCALDB_FAIL_REASON=缺少 TUNNEL_TOKEN：远程库无法经 Cloudflare Tunnel 回连本地 publisher" >> "$GITHUB_ENV"
+            echo "::warning::未配置 TUNNEL_TOKEN，跳过远程逻辑复制订阅"
+            exit 1
+          fi
+          if [ -z "${REMOTE_PG_DSN:-}" ]; then
+            echo "LOCALDB_FAIL_REASON=缺少 REMOTE_PG_DSN secret" >> "$GITHUB_ENV"
+            exit 1
+          fi
+          echo "::add-mask::${REMOTE_PG_DSN}"
+          echo "::add-mask::${TUNNEL_TOKEN}"
+
+          # 远程是 PG18，容器里的客户端版本/退出行为不好排查，改用 runner 上的 PG18 客户端
+          if ! command -v pg_dump >/dev/null 2>&1 || ! pg_dump --version | grep -q '18\.'; then
+            sudo install -d /usr/share/postgresql-common/pgdg
+            sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+              https://www.postgresql.org/media/keys/ACCC4CF8.asc
+            echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] \
+              https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
+              | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq postgresql-client-18
+          fi
+          pg_dump --version
+
+          # 0) 先确认远程库可达（runner 直连 REMOTE_PG_DSN；不通则明确失败并回退）
+          if ! timeout 25 psql "$REMOTE_PG_DSN" -Atc "select 1" >/dev/null 2>/tmp/remote-probe.err; then
+            echo "LOCALDB_FAIL_REASON=远程库不可达（psql 连接失败：$(tail -1 /tmp/remote-probe.err | sed -E 's#postgres(ql)?://[^ ]+#<dsn>#g')）" >> "$GITHUB_ENV"
+            echo "::warning::远程库不可达，本轮回退本地空库"
+            exit 1
+          fi
+          echo "✓ 远程库可达"
+
+          LOCAL_PG_PW=$(openssl rand -hex 16)
+          echo "::add-mask::${LOCAL_PG_PW}"
+          echo "LOCAL_PG_PW=${LOCAL_PG_PW}" >> "$GITHUB_ENV"
+          LOCAL_DSN="postgres://ruoyi:${LOCAL_PG_PW}@127.0.0.1:5432/ruoyi?sslmode=disable"
+          echo "::add-mask::${LOCAL_DSN}"
+          echo "LOCAL_PG_DSN=${LOCAL_DSN}" >> "$GITHUB_ENV"
+          echo "LOCAL_PG_CONTAINER=ruoyi-local-pg" >> "$GITHUB_ENV"
+
+          # 失败时把远程订阅清掉，避免它继续指向已经消失的本地发布端；
+          # 步骤本身 continue-on-error，app 会退回本地空库继续服务。
+          cleanup() {
+            rc=$?
+            if [ "${rc}" -ne 0 ]; then
+              echo "LOCALDB_FAIL_REASON=步骤异常退出 rc=${rc}（检查上方最后的命令输出）" >> "$GITHUB_ENV"
+              psql "$REMOTE_PG_DSN" -v ON_ERROR_STOP=0 >/dev/null 2>&1 <<'SQL' || true
+          SELECT 'ALTER SUBSCRIPTION ruoyi_local_sub DISABLE'
+          WHERE EXISTS (SELECT 1 FROM pg_subscription WHERE subname='ruoyi_local_sub')\gexec
+          SELECT 'ALTER SUBSCRIPTION ruoyi_local_sub SET (slot_name = NONE)'
+          WHERE EXISTS (SELECT 1 FROM pg_subscription WHERE subname='ruoyi_local_sub')\gexec
+          SELECT 'DROP SUBSCRIPTION ruoyi_local_sub'
+          WHERE EXISTS (SELECT 1 FROM pg_subscription WHERE subname='ruoyi_local_sub')\gexec
+          SQL
+            fi
+          }
+          trap cleanup EXIT
+
+          # 1) 先停掉上一轮的订阅，避免它继续向已消失的本地发布端重试
+          psql "$REMOTE_PG_DSN" -v ON_ERROR_STOP=1 <<'SQL'
+          SELECT 'ALTER SUBSCRIPTION ruoyi_local_sub DISABLE'
+          WHERE EXISTS (SELECT 1 FROM pg_subscription WHERE subname='ruoyi_local_sub')\gexec
+          SELECT 'ALTER SUBSCRIPTION ruoyi_local_sub SET (slot_name = NONE)'
+          WHERE EXISTS (SELECT 1 FROM pg_subscription WHERE subname='ruoyi_local_sub')\gexec
+          SELECT 'DROP SUBSCRIPTION ruoyi_local_sub'
+          WHERE EXISTS (SELECT 1 FROM pg_subscription WHERE subname='ruoyi_local_sub')\gexec
+          SQL
+
+          # 2) 从远程库做一次一致性种子
+          echo "=== 从远程库导出种子 ==="
+          pg_dump --no-owner --no-acl --format=custom --verbose \
+            --lock-wait-timeout=120s \
+            --file=/tmp/ruoyi-seed.dump "$REMOTE_PG_DSN"
+
+          # 3) 起本地 PG（wal_level=logical 供订阅使用）
+          sudo systemctl stop postgresql >/dev/null 2>&1 || true
+          sudo pkill -f 'postgres.*5432' >/dev/null 2>&1 || true
+          if sudo ss -lnt 2>/dev/null | grep -q ':5432 '; then
+            echo "::warning::5432 仍被占用，尝试继续使用容器映射"
+            sudo ss -lntp 2>/dev/null | grep ':5432 ' || true
+          fi
+          docker rm -f ruoyi-local-pg >/dev/null 2>&1 || true
+          docker run -d --name ruoyi-local-pg \
+            -e POSTGRES_USER=ruoyi \
+            -e POSTGRES_PASSWORD="${LOCAL_PG_PW}" \
+            -e POSTGRES_DB=ruoyi \
+            -p 127.0.0.1:5432:5432 \
+            postgres:18 \
+            -c wal_level=logical \
+            -c max_wal_senders=10 \
+            -c max_replication_slots=10 \
+            -c listen_addresses='*' > /tmp/localpg-run.log 2>&1 || {
+              echo "LOCALDB_FAIL_REASON=容器启动失败: $(tail -3 /tmp/localpg-run.log)" >> "$GITHUB_ENV"
+              echo "::error::本地 PG 容器启动失败"; cat /tmp/localpg-run.log; exit 1; }
+
+          ready=0
+          for i in $(seq 1 90); do
+            if pg_isready -h 127.0.0.1 -p 5432 -U ruoyi -d ruoyi >/dev/null 2>&1; then ready=1; break; fi
+            if ! docker ps --format '{{.Names}}' | grep -q '^ruoyi-local-pg$'; then
+              echo "LOCALDB_FAIL_REASON=容器已退出: $(docker logs --tail 5 ruoyi-local-pg 2>&1 | tr '\n' ' ')" >> "$GITHUB_ENV"
+              echo "::error::本地 PG 容器已退出"; docker logs --tail 60 ruoyi-local-pg 2>&1; exit 1
+            fi
+            sleep 2
+          done
+          if [ "${ready}" -ne 1 ]; then
+            echo "LOCALDB_FAIL_REASON=180s未就绪: ps=$(docker ps -a --filter name=ruoyi-local-pg --format '{{.Status}}')" >> "$GITHUB_ENV"
+            echo "::error::本地 PG 180s 内未就绪"
+            docker logs --tail 100 ruoyi-local-pg 2>&1 || true
+            exit 1
+          fi
+          echo "✓ 本地 PG 已监听 5432（第 ${i} 次探测）"
+
+          # 4) 恢复种子
+          echo "=== 恢复种子到本地库 ==="
+          pg_restore --no-owner --no-acl --single-transaction --exit-on-error \
+            --dbname="${LOCAL_DSN}" /tmp/ruoyi-seed.dump
+
+          # 4.5) 重置全部序列到 max(id)（逻辑复制不复制 sequence，避免本地写入撞主键）
+          echo "=== 重置序列到 max(id)+1 ==="
+          PGPASSWORD="${LOCAL_PG_PW}" psql -h 127.0.0.1 -p 5432 -U ruoyi -d ruoyi -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$
+          DECLARE
+            r record;
+            maxid bigint;
+          BEGIN
+            FOR r IN
+              SELECT c.relname AS tbl, a.attname AS col,
+                     pg_get_serial_sequence(quote_ident(c.relname), a.attname) AS seq
+              FROM pg_class c
+              JOIN pg_namespace n ON n.oid = c.relnamespace
+              JOIN pg_attribute a ON a.attrelid = c.oid
+              WHERE c.relkind = 'r'
+                AND n.nspname = 'public'
+                AND a.attnum > 0
+                AND NOT a.attisdropped
+                AND pg_get_serial_sequence(quote_ident(c.relname), a.attname) IS NOT NULL
+            LOOP
+              EXECUTE format('SELECT COALESCE(max(%I), 0) FROM %I', r.col, r.tbl) INTO maxid;
+              PERFORM setval(r.seq, GREATEST(maxid, 1), maxid > 0);
+            END LOOP;
+          END $$;
+          SQL
+          echo "✓ 序列已对齐"
+
+          # 5) 发布端：publication + 复制权限
+          PGPASSWORD="${LOCAL_PG_PW}" psql -h 127.0.0.1 -p 5432 -U ruoyi -d ruoyi -v ON_ERROR_STOP=1 <<'SQL'
+          DROP PUBLICATION IF EXISTS ruoyi_pub;
+          CREATE PUBLICATION ruoyi_pub FOR ALL TABLES;
+          SQL
+          docker exec ruoyi-local-pg bash -c \
+            'grep -q "^host replication all 127.0.0.1/32" "$PGDATA/pg_hba.conf" || echo "host replication all 127.0.0.1/32 scram-sha-256" >> "$PGDATA/pg_hba.conf"'
+          PGPASSWORD="${LOCAL_PG_PW}" psql -h 127.0.0.1 -p 5432 -U ruoyi -d postgres -c "select pg_reload_conf();" >/dev/null
+
+          # 6) 远程订阅：通过 pg.monoi.us.ci -> pg-access -> 本地 5432
+          echo "=== 在远程库建立订阅 ==="
+          psql "$REMOTE_PG_DSN" -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$
+          BEGIN
+            IF NOT pg_has_role(current_user, 'pg_create_subscription', 'MEMBER') THEN
+              GRANT pg_create_subscription TO CURRENT_USER;
+            END IF;
+          EXCEPTION WHEN OTHERS THEN
+            RAISE NOTICE 'grant pg_create_subscription skipped: %', SQLERRM;
+          END $$;
+          SQL
+          psql "$REMOTE_PG_DSN" -v ON_ERROR_STOP=1 <<SQL
+          CREATE SUBSCRIPTION ruoyi_local_sub
+            CONNECTION 'host=127.0.0.1 port=15432 dbname=ruoyi user=ruoyi password=${LOCAL_PG_PW} sslmode=disable'
+            PUBLICATION ruoyi_pub
+            WITH (copy_data = false, create_slot = true, enabled = true);
+          SQL
+
+          # 7) 等订阅进入 streaming，再让 app 连本地库
+          ok=0
+          for i in $(seq 1 90); do
+            n=$(PGPASSWORD="${LOCAL_PG_PW}" psql -h 127.0.0.1 -p 5432 -U ruoyi -d ruoyi -Atc \
+              "select count(*) from pg_stat_replication where application_name='ruoyi_local_sub' and state='streaming'" 2>/dev/null || echo 0)
+            if [ "${n}" = "1" ]; then ok=1; break; fi
+            sleep 2
+          done
+          [ "${ok}" -eq 1 ] || {
+            echo "LOCALDB_FAIL_REASON=远程订阅未进入streaming（检查 pg-access/隧道/publisher）" >> "$GITHUB_ENV"
+            echo "::error::远程订阅未进入 streaming"; exit 1; }
+
+          # 8) app / preflight 都切到本地库
+          echo "APP_PG_DSN=${LOCAL_DSN}" >> "$GITHUB_ENV"
+          echo "RUOYI_PG_DSN=${LOCAL_DSN}" >> "$GITHUB_ENV"
+          echo "✓ 本地 PG 就绪，远程订阅已进入 streaming（本地写入实时同步回远程库）"
+
+      - name: Report local DB fallback
+        if: steps.localdb.outcome == 'failure'
+        env:
+          FAIL_REASON: ${{ env.LOCALDB_FAIL_REASON }}
+        run: |
+          echo "::warning::本地库/远程订阅初始化失败，本轮回退本地空库（数据不会同步回远程库）"
+          echo "=== 失败原因诊断 ==="
+          echo "${FAIL_REASON:-（未捕获到标记，查看上一步日志）}"
+          {
+            echo "### 本地库回退诊断"
+            echo ""
+            echo '```'
+            echo "${FAIL_REASON:-unknown}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Start fallback local PostgreSQL
+        if: steps.localdb.outcome != 'success'
+        run: |
+          set -euo pipefail
+          if [ "${DB_MODE:-local}" = "remote" ] && [ -n "${REMOTE_PG_DSN:-}" ]; then
+            echo "DB_MODE=remote：app 直连远程库（不启本地 PG）"
+            echo "APP_PG_DSN=${REMOTE_PG_DSN}" >> "$GITHUB_ENV"
+            echo "LOCAL_PG_CONTAINER=" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          echo "=== 回退：本地空库（每轮重建，不持久化） ==="
           sudo systemctl stop postgresql >/dev/null 2>&1 || true
           docker rm -f ruoyi-pg >/dev/null 2>&1 || true
           docker run -d --name ruoyi-pg \
@@ -99,30 +500,39 @@ jobs:
             sleep 2
           done
           [ "${ready}" -eq 1 ] || { echo "::error::PG 90s 未就绪"; docker logs --tail 50 ruoyi-pg; exit 1; }
-          echo "✓ PostgreSQL 已就绪（第 ${i} 次探测）"
+          echo "APP_PG_DSN=${PG_DSN}" >> "$GITHUB_ENV"
+          echo "LOCAL_PG_CONTAINER=ruoyi-pg" >> "$GITHUB_ENV"
+          echo "✓ 回退 PostgreSQL 已就绪（第 ${i} 次探测）"
 
       - name: Init database schema and seed
-        env:
-          RUOYI_PG_DSN: ${{ env.PG_DSN }}
         run: |
           set -euo pipefail
           [ -n "${RUOYI_ADMIN_USERNAME:-}" ] || { echo "::error::缺少 secrets.RUOYI_ADMIN_USERNAME（初始管理员账号）"; exit 1; }
           [ -n "${RUOYI_ADMIN_PASSWORD:-}" ] || { echo "::error::缺少 secrets.RUOYI_ADMIN_PASSWORD（初始管理员密码）"; exit 1; }
           mkdir -p "${DATA_DIR}"
-          ./target/release/ruoyi migrate --pg-dsn "${PG_DSN}"
-          echo "✓ migrate + seed 完成（管理员账号来自 secrets）"
+          DSN="${APP_PG_DSN:-$PG_DSN}"
+          echo "::add-mask::${DSN}"
+          RUOYI_PG_DSN="${DSN}" ./target/release/ruoyi migrate --pg-dsn "${DSN}"
+          echo "✓ migrate + seed 完成（幂等；本地库已恢复远程种子时仅补齐缺失默认数据）"
 
       - name: Start ruoyi API
         env:
-          RUOYI_PG_DSN: ${{ env.PG_DSN }}
           RUOYI_ADDR: ${{ env.APP_ADDR }}
           RUOYI_AUTO_INTEL_SYNC: "true"
           RUOYI_NUCLEI_AUTO_CLONE: "true"
         run: |
           set -euo pipefail
+          DSN="${APP_PG_DSN:-$PG_DSN}"
+          echo "::add-mask::${DSN}"
+          GPROXY=""
+          if [ ! -f /tmp/proxycat-disabled ]; then
+            GPROXY="http://127.0.0.1:${PROXYCAT_LOCAL_PORT}"
+          fi
+          echo "GLOBAL_PROXY_SET=${GPROXY:+1}" >> "$GITHUB_ENV"
+          RUOYI_PG_DSN="${DSN}" RUOYI_GLOBAL_PROXY="${GPROXY}" \
           nohup ./target/release/ruoyi serve \
             --addr "${APP_ADDR}" \
-            --pg-dsn "${PG_DSN}" \
+            --pg-dsn "${DSN}" \
             --data-dir "${DATA_DIR}" \
             --no-captcha \
             > /tmp/ruoyi-api.log 2>&1 &
@@ -138,6 +548,31 @@ jobs:
             sleep 2
           done
           [ "${ok}" -eq 1 ] || { echo "::error::API 240s 未就绪"; tail -60 /tmp/ruoyi-api.log | sed -E 's#postgres(ql)?://[^ ]+#<dsn>#g'; exit 1; }
+
+      - name: Point ruoyi global proxy at ProxyCat
+        run: |
+          set -uo pipefail
+          if [ -f /tmp/proxycat-disabled ]; then
+            echo "ProxyCat 未启用，跳过全局出口代理设置（保持直连）"
+            exit 0
+          fi
+          BASE="http://127.0.0.1:${APP_LOCAL_PORT}"
+          TOKEN=$(curl -sS -m 15 -X POST "${BASE}/login" \
+            -H 'Content-Type: application/json' \
+            -d "{\"username\":\"${RUOYI_ADMIN_USERNAME}\",\"password\":\"${RUOYI_ADMIN_PASSWORD}\"}" \
+            2>/dev/null | python3 -c "import json,sys;d=json.load(sys.stdin);print((d.get('data') or {}).get('token') or d.get('token') or '')" 2>/dev/null || true)
+          echo "::add-mask::${TOKEN}"
+          if [ -z "${TOKEN}" ]; then
+            echo "::warning::未拿到 JWT（环境变量 RUOYI_GLOBAL_PROXY 已兜底），跳过设置页写入"
+            exit 0
+          fi
+          CODE=$(curl -sS -m 15 -o /tmp/gp-resp.json -w '%{http_code}' -X PUT "${BASE}/business/settings" \
+            -H 'Content-Type: application/json' \
+            -H "Authorization: Bearer ${TOKEN}" \
+            -d "{\"biz.egress.global_proxy\":\"http://127.0.0.1:${PROXYCAT_LOCAL_PORT}\"}" || echo 000)
+          echo "biz.egress.global_proxy set -> HTTP ${CODE}"
+          [ "${CODE}" = "200" ] && echo "✓ ruoyi 全局出口代理已指向 ProxyCat（http://127.0.0.1:${PROXYCAT_LOCAL_PORT}）" \
+            || echo "::warning::全局出口代理设置失败（环境变量已兜底）: $(head -c 200 /tmp/gp-resp.json 2>/dev/null)"
 
       - name: Clone nuclei templates (background)
         continue-on-error: true
@@ -193,63 +628,6 @@ jobs:
           [ "${ok}" -eq 1 ] || { echo "::error::前端 60s 未就绪"; tail -30 /tmp/web.log; exit 1; }
           echo "✓ 前端静态服务就绪（:${WEB_LOCAL_PORT} → 后端 :${APP_LOCAL_PORT}）"
 
-      - name: Install cloudflared
-        run: |
-          set -euo pipefail
-          curl -fsSL -o /tmp/cloudflared \
-            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
-          install -m 0755 /tmp/cloudflared /usr/local/bin/cloudflared
-          cloudflared --version
-
-      - name: Start public tunnel
-        env:
-          TUNNEL_TOKEN: ${{ secrets.TUNNEL_TOKEN }}
-        run: |
-          set -euo pipefail
-          [ -n "${TUNNEL_TOKEN:-}" ] && echo "::add-mask::${TUNNEL_TOKEN}"
-          if [ -n "${TUNNEL_TOKEN:-}" ]; then
-            echo "模式：固定 Tunnel（TUNNEL_TOKEN）"
-            nohup cloudflared tunnel --no-autoupdate run --token "${TUNNEL_TOKEN}" \
-              > /tmp/tunnel.log 2>&1 &
-            echo $! > /tmp/tunnel.pid
-            echo "PUBLIC_URL=已配置固定 Tunnel（域名见 Cloudflare 后台）" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "模式：Quick Tunnel（临时域名，每次接棒会变化）"
-            # --url 指向前端；前端 dev-server 已把 /api 反代到本地后端。
-            nohup cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:${WEB_LOCAL_PORT}" \
-              > /tmp/tunnel.log 2>&1 &
-            echo $! > /tmp/tunnel.pid
-          fi
-          ok=0
-          url=""
-          for i in $(seq 1 60); do
-            if ! kill -0 "$(cat /tmp/tunnel.pid)" 2>/dev/null; then
-              echo "::error::tunnel 进程退出"; tail -30 /tmp/tunnel.log; exit 1; fi
-            url=$(grep -oE 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' /tmp/tunnel.log | head -1 || true)
-            if [ -n "${TUNNEL_TOKEN:-}" ]; then
-              if grep -qiE 'connection|registered|tunnel.*connected' /tmp/tunnel.log; then ok=1; break; fi
-            elif [ -n "${url}" ]; then ok=1; break; fi
-            sleep 2
-          done
-          [ "${ok}" -eq 1 ] || { echo "::warning::tunnel 未在 120s 内报告就绪，继续服务"; }
-          if [ -n "${url}" ]; then
-            echo "PUBLIC_URL=${url}" >> "$GITHUB_ENV"
-            # 临时公网域名不是凭据，就是要给人访问的入口，不做 mask（mask 会显示成 ***）。
-            echo "## ruoyi 公网入口（点击即可访问）" >> "$GITHUB_STEP_SUMMARY"
-            echo "" >> "$GITHUB_STEP_SUMMARY"
-            echo "**${url}**" >> "$GITHUB_STEP_SUMMARY"
-            echo "" >> "$GITHUB_STEP_SUMMARY"
-            echo "每次接棒轮会换一个新域名；如需固定域名，配置 TUNNEL_TOKEN secret。" >> "$GITHUB_STEP_SUMMARY"
-            echo ""
-            echo "=========================================================="
-            echo "  ✓ 公网入口：${url}"
-            echo "  在本次 run 页面的 Summary 面板也能看到（可点击）"
-            echo "=========================================================="
-          elif [ -z "${TUNNEL_TOKEN:-}" ]; then
-            echo "## ruoyi 公网入口" >> "$GITHUB_STEP_SUMMARY"
-            echo "Quick Tunnel 域名见本次 run 日志（grep trycloudflare.com）。" >> "$GITHUB_STEP_SUMMARY"
-          fi
-
       - name: Publish tunnel URL as deployment
         continue-on-error: true
         env:
@@ -280,6 +658,19 @@ jobs:
           echo "--- /version ---"; curl -sS -m 5 "http://127.0.0.1:${APP_LOCAL_PORT}/version" || true
           echo ""
           echo "--- web root ---"; curl -sS -m 5 -o /dev/null -w 'HTTP %{http_code}\n' "http://127.0.0.1:${WEB_LOCAL_PORT}/" || true
+          echo "--- proxycat panel (local) ---"
+          if [ ! -f /tmp/proxycat-disabled ]; then
+            pcode=$(curl -sS -m 8 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PROXYCAT_PANEL_PORT}/" || echo 000)
+            echo "http://127.0.0.1:${PROXYCAT_PANEL_PORT}/ -> HTTP ${pcode}（401/403=面板在，令牌未带）"
+            if [ -n "${PROXYCAT_PANEL_HOST:-}" ]; then
+              pcode2=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' "https://${PROXYCAT_PANEL_HOST}/" || echo 000)
+              echo "https://${PROXYCAT_PANEL_HOST}/ -> HTTP ${pcode2}（401/403=面板在，令牌未带）"
+            else
+              echo "面板未配置 PROXYCAT_PANEL_HOST，跳过公网探测"
+            fi
+          else
+            echo "ProxyCat 未启用，跳过"
+          fi
 
       - name: Prune old workflow runs
         env:
@@ -310,7 +701,7 @@ jobs:
           wf="deploy-app.yml"
           branch=$(gh api "repos/${repo}" --jq '.default_branch')
           for i in 1 2 3; do
-            if gh workflow run "${wf}" --repo "${repo}" --ref "${branch}" -f successor=true; then
+            if gh workflow run "${wf}" --repo "${repo}" --ref "${branch}" -f successor=true -f db_mode="${DB_MODE:-local}"; then
               echo "✓ 接棒轮已排入（第 ${i} 次，successor=true）"
               exit 0
             fi
@@ -329,6 +720,9 @@ jobs:
           [ -n "${TUNNEL_TOKEN:-}" ] && echo "::add-mask::${TUNNEL_TOKEN}"
           MY_ID=${GITHUB_RUN_ID}
           RETIRE_COUNT=0
+          DSN="${APP_PG_DSN:-$PG_DSN}"
+          echo "::add-mask::${DSN}"
+          PG_CONTAINER="${LOCAL_PG_CONTAINER:-ruoyi-pg}"
 
           check_successor() {
             local ready
@@ -355,17 +749,28 @@ jobs:
             if ! kill -0 "$(cat /tmp/api.pid 2>/dev/null || echo 0)" 2>/dev/null; then
               echo "[$(date +%T)] API 不在，重启"
               cd "${GITHUB_WORKSPACE}"
-              RUOYI_PG_DSN="${PG_DSN}" RUOYI_ADDR="${APP_ADDR}" RUOYI_AUTO_INTEL_SYNC=true RUOYI_NUCLEI_AUTO_CLONE=true \
-                nohup ./target/release/ruoyi serve --addr "${APP_ADDR}" --pg-dsn "${PG_DSN}" \
+              GPROXY=""
+              [ -f /tmp/proxycat-disabled ] || GPROXY="http://127.0.0.1:${PROXYCAT_LOCAL_PORT}"
+              RUOYI_PG_DSN="${DSN}" RUOYI_GLOBAL_PROXY="${GPROXY}" RUOYI_ADDR="${APP_ADDR}" RUOYI_AUTO_INTEL_SYNC=true RUOYI_NUCLEI_AUTO_CLONE=true \
+                nohup ./target/release/ruoyi serve --addr "${APP_ADDR}" --pg-dsn "${DSN}" \
                   --data-dir "${DATA_DIR}" --no-captcha >> /tmp/ruoyi-api.log 2>&1 &
               echo $! > /tmp/api.pid
             fi
             # PG 自愈
-            if ! docker ps --format '{{.Names}}' | grep -q '^ruoyi-pg$'; then
-              echo "[$(date +%T)] PG 容器不在，重启"
-              docker start ruoyi-pg >/dev/null 2>&1 || \
-                docker run -d --name ruoyi-pg -e POSTGRES_USER=ruoyi -e POSTGRES_PASSWORD=ruoyi \
-                  -e POSTGRES_DB=ruoyi -p 127.0.0.1:5432:5432 postgres:16 >/dev/null 2>&1
+            if [ -n "${PG_CONTAINER}" ] && ! docker ps --format '{{.Names}}' | grep -q "^${PG_CONTAINER}$"; then
+              echo "[$(date +%T)] PG 容器 ${PG_CONTAINER} 不在，重启"
+              if ! docker start "${PG_CONTAINER}" >/dev/null 2>&1; then
+                if [ -z "${LOCAL_PG_PW:-}" ]; then
+                  docker rm -f "${PG_CONTAINER}" >/dev/null 2>&1 || true
+                  docker run -d --name "${PG_CONTAINER}" -e POSTGRES_USER=ruoyi -e POSTGRES_PASSWORD=ruoyi \
+                    -e POSTGRES_DB=ruoyi -p 127.0.0.1:5432:5432 postgres:16 >/dev/null 2>&1 || true
+                else
+                  docker rm -f "${PG_CONTAINER}" >/dev/null 2>&1 || true
+                  docker run -d --name "${PG_CONTAINER}" -e POSTGRES_USER=ruoyi -e POSTGRES_PASSWORD="${LOCAL_PG_PW}" \
+                    -e POSTGRES_DB=ruoyi -p 127.0.0.1:5432:5432 postgres:18 \
+                    -c wal_level=logical -c max_wal_senders=10 -c max_replication_slots=10 -c listen_addresses='*' >/dev/null 2>&1 || true
+                fi
+              fi
             fi
             # 前端自愈
             if ! kill -0 "$(cat /tmp/web.pid 2>/dev/null || echo 0)" 2>/dev/null; then
@@ -385,10 +790,17 @@ jobs:
               fi
               echo $! > /tmp/tunnel.pid
             fi
+            # ProxyCat 自愈
+            if [ ! -f /tmp/proxycat-disabled ] && ! kill -0 "$(cat /tmp/proxycat.pid 2>/dev/null || echo 0)" 2>/dev/null; then
+              echo "[$(date +%T)] ProxyCat 不在，重启"
+              cd /opt/proxycat
+              nohup python3 app.py >> /tmp/proxycat.log 2>&1 &
+              echo $! > /tmp/proxycat.pid
+            fi
 
             health=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 6 \
               "http://127.0.0.1:${APP_LOCAL_PORT}/health" || echo 000)
-            echo "[$(date +%T)] 心跳 #${n} health=${health} api=$(pgrep -fc ruoyi || true) web=$(pgrep -fc dev-server || true) tunnel=$(pgrep -fc cloudflared || true)"
+            echo "[$(date +%T)] 心跳 #${n} health=${health} api=$(pgrep -fc ruoyi || true) web=$(pgrep -fc dev-server || true) tunnel=$(pgrep -fc cloudflared || true) proxycat=$(pgrep -fc 'proxycat' || true)"
 
             # successor 就绪 → 老轮退位
             if ! check_successor; then
@@ -396,10 +808,10 @@ jobs:
               echo "[$(date +%T)] 检测到 successor，退位倒计时 $((2-RETIRE_COUNT))"
               if [ "$RETIRE_COUNT" -ge 2 ]; then
                 echo "[$(date +%T)] successor 已接管，老轮退出并释放端口"
-                for pf in /tmp/api.pid /tmp/web.pid /tmp/tunnel.pid; do
+                for pf in /tmp/api.pid /tmp/web.pid /tmp/tunnel.pid /tmp/proxycat.pid /tmp/pg-access.pid; do
                   [ -f "$pf" ] && kill -TERM "$(cat "$pf" 2>/dev/null || echo 0)" 2>/dev/null || true
                 done
-                docker stop ruoyi-pg >/dev/null 2>&1 || true
+                [ -n "${PG_CONTAINER}" ] && docker stop "${PG_CONTAINER}" >/dev/null 2>&1 || true
                 break
               fi
             else
