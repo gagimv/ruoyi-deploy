@@ -9,7 +9,7 @@ jobs:
         env:
           REMOTE_PG_DSN: ${{ secrets.REMOTE_PG_DSN }}
         run: |
-          set -uo pipefail
+          set +e
           sudo apt-get update -qq >/dev/null 2>&1 || true
           sudo apt-get install -y -qq postgresql-client >/dev/null 2>&1 || true
           psql --version || true
@@ -94,9 +94,11 @@ jobs:
           export PGPASSWORD="$(cat /tmp/pgpass.txt)"
           echo "--- attempt via ws bridge ---"
           timeout 25 psql "host=127.0.0.1 port=15433 user=${USER} dbname=${DB} sslmode=disable" -Atc "select current_user, current_database(), version()" 2>&1 | head -5
+          echo "--- ws.log ---"; cat /tmp/ws.log
           echo "--- attempt via pg.monoi.us.ci with cloudflared access ---"
           curl -fsSL -o /tmp/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 && chmod +x /tmp/cloudflared
           nohup /tmp/cloudflared access tcp --hostname pg.monoi.us.ci --url 127.0.0.1:15432 > /tmp/cfaccess.log 2>&1 &
           sleep 3
           timeout 25 psql "host=127.0.0.1 port=15432 user=${USER} dbname=${DB} sslmode=disable" -Atc "select current_user, current_database(), version()" 2>&1 | head -5
+          echo "--- cfaccess.log ---"; tail -20 /tmp/cfaccess.log
           echo "--- done ---"
