@@ -1,0 +1,64 @@
+name: backup-db
+
+# 一次性远程持久库整库备份（custom 格式，分片上传 artifact）。
+# 本机直连远程库大表长传输容易卡死，改由 runner 完成 dump + 上传。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - name: Install PostgreSQL 18 client
+        run: |
+          set -euo pipefail
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] \
+            https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client-18
+          pg_dump --version
+
+      - name: Dump remote database
+        env:
+          REMOTE_PG_DSN: ${{ secrets.REMOTE_PG_DSN }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::${REMOTE_PG_DSN}"
+          [ -n "${REMOTE_PG_DSN:-}" ] || { echo "::error::缺少 secrets.REMOTE_PG_DSN"; exit 1; }
+          mkdir -p /tmp/backup-parts
+          pg_dump --no-owner --no-acl --format=custom --compress=6 \
+            --lock-wait-timeout=120s --verbose \
+            --file=/tmp/remote_appdb_full.dump "$REMOTE_PG_DSN"
+          ls -la /tmp/remote_appdb_full.dump
+          sha256sum /tmp/remote_appdb_full.dump | tee /tmp/remote_appdb_full.dump.sha256
+          TOC_LINES=$(pg_restore --list /tmp/remote_appdb_full.dump | wc -l)
+          echo "TOC_LINES=${TOC_LINES}" | tee /tmp/toc-lines.txt
+          split -b 1800m -d -a 2 /tmp/remote_appdb_full.dump /tmp/backup-parts/part-
+          ls -la /tmp/backup-parts
+          {
+            echo "### 远程库备份完成"
+            echo ""
+            echo "- dump 大小：$(ls -la /tmp/remote_appdb_full.dump | awk '{print $5}') bytes"
+            echo "- sha256：$(awk '{print $1}' /tmp/remote_appdb_full.dump.sha256)"
+            echo "- TOC 条目数：${TOC_LINES}"
+            echo "- 分片数：$(ls /tmp/backup-parts | wc -l)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload backup artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: remote-db-backup-${{ github.run_id }}
+          path: |
+            /tmp/backup-parts/*
+            /tmp/remote_appdb_full.dump.sha256
+            /tmp/toc-lines.txt
+          retention-days: 7
+          compression-level: 0
