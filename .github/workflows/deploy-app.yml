@@ -550,6 +550,65 @@ jobs:
           RUOYI_PG_DSN="${DSN}" ./target/release/ruoyi migrate --pg-dsn "${DSN}"
           echo "✓ migrate + seed 完成（幂等；本地库已恢复远程种子时仅补齐缺失默认数据）"
 
+      - name: Migrate legacy data (old ruoyi-vs tables)
+        # 把远程库里旧版 ruoyi-vs 的 83 张表（tasks/findings/assets/task_scope/...）迁移到本项目
+        # biz_* 表（任务、漏洞、资产、范围、证据、复测、附件元数据、模板、LLM 配置）。
+        # 幂等：脚本以 sys_config.migration.legacy_v1 为标记，只执行一次；本地 publisher 写入会经
+        # 逻辑复制实时同步回远程库，下一轮接棒从远程种子恢复后数据仍在。
+        run: |
+          set -euo pipefail
+          DSN="${APP_PG_DSN:-$PG_DSN}"
+          echo "::add-mask::${DSN}"
+          if ! command -v psql >/dev/null 2>&1; then
+            echo "::warning::psql 不可用，跳过旧版数据迁移"
+            exit 0
+          fi
+          HAS_OLD=$(psql "$DSN" -Atc "select (to_regclass('public.tasks') is not null and to_regclass('public.findings') is not null and to_regclass('public.assets') is not null)::int" 2>/dev/null || echo 0)
+          if [ "${HAS_OLD}" != "1" ]; then
+            echo "未发现旧版表（或为回退空库），跳过旧版数据迁移"
+            exit 0
+          fi
+          if [ ! -f ops/migrate_legacy_v1.sql ]; then
+            echo "::warning::缺少 ops/migrate_legacy_v1.sql，跳过旧版数据迁移"
+            exit 0
+          fi
+          psql "$DSN" -v ON_ERROR_STOP=1 -f ops/migrate_legacy_v1.sql
+          # 逻辑复制不复制 sequence：本地 publisher 与远程 subscriber 都把序列对齐到 max(id)
+          align_seq() {
+            psql "$1" -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
+          DO $$
+          DECLARE r record; maxid bigint;
+          BEGIN
+            FOR r IN
+              SELECT c.relname AS tbl, a.attname AS col,
+                     pg_get_serial_sequence(quote_ident(c.relname), a.attname) AS seq
+              FROM pg_class c
+              JOIN pg_namespace n ON n.oid = c.relnamespace
+              JOIN pg_attribute a ON a.attrelid = c.oid
+              WHERE c.relkind = 'r' AND n.nspname = 'public' AND a.attnum > 0
+                AND NOT a.attisdropped
+                AND pg_get_serial_sequence(quote_ident(c.relname), a.attname) IS NOT NULL
+            LOOP
+              EXECUTE format('SELECT COALESCE(max(%I), 0) FROM %I', r.col, r.tbl) INTO maxid;
+              PERFORM setval(r.seq, GREATEST(maxid, 1), maxid > 0);
+            END LOOP;
+          END $$;
+          SQL
+          }
+          align_seq "$DSN"
+          if [ -n "${REMOTE_PG_DSN:-}" ] && [ "${REMOTE_PG_DSN}" != "${DSN}" ]; then
+            if align_seq "$REMOTE_PG_DSN"; then echo "✓ 远程库序列已对齐"; else echo "::warning::远程库序列对齐失败（不影响数据）"; fi
+          fi
+          COUNTS=$(psql "$DSN" -Atc "select 'marker=' || COALESCE((select config_value from sys_config where config_key='migration.legacy_v1'),'none') || ' tasks=' || (select count(*) from biz_task) || ' findings=' || (select count(*) from biz_finding) || ' assets=' || (select count(*) from biz_asset) || ' evidence=' || (select count(*) from biz_evidence) || ' scopes=' || (select count(*) from biz_scope) || ' artifacts=' || (select count(*) from biz_artifact) || ' templates=' || (select count(*) from biz_task_template) || ' llm_profiles=' || (select count(*) from biz_llm_profile)" 2>/dev/null || echo "counts unavailable")
+          echo "✓ 旧版数据迁移完成：${COUNTS}"
+          {
+            echo "### 旧版数据迁移结果"
+            echo ""
+            echo '```'
+            echo "${COUNTS}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Start ruoyi API
         env:
           RUOYI_ADDR: ${{ env.APP_ADDR }}
