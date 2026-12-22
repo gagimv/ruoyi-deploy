@@ -310,17 +310,26 @@ jobs:
 
           # 失败时把远程订阅清掉，避免它继续指向已经消失的本地发布端；
           # 步骤本身 continue-on-error，app 会退回本地空库继续服务。
+          # 注意：appuser 不是 superuser，读不了 pg_subscription（含口令），
+          # 只能通过 pg_stat_subscription 列出订阅名，再逐条用 DO/EXCEPTION 兜底清理。
           cleanup() {
             rc=$?
             if [ "${rc}" -ne 0 ]; then
               echo "LOCALDB_FAIL_REASON=步骤异常退出 rc=${rc}（检查上方最后的命令输出）" >> "$GITHUB_ENV"
               psql "$REMOTE_PG_DSN" -v ON_ERROR_STOP=0 >/dev/null 2>&1 <<'SQL' || true
-          SELECT 'ALTER SUBSCRIPTION ruoyi_local_sub DISABLE'
-          WHERE EXISTS (SELECT 1 FROM pg_subscription WHERE subname='ruoyi_local_sub')\gexec
-          SELECT 'ALTER SUBSCRIPTION ruoyi_local_sub SET (slot_name = NONE)'
-          WHERE EXISTS (SELECT 1 FROM pg_subscription WHERE subname='ruoyi_local_sub')\gexec
-          SELECT 'DROP SUBSCRIPTION ruoyi_local_sub'
-          WHERE EXISTS (SELECT 1 FROM pg_subscription WHERE subname='ruoyi_local_sub')\gexec
+          DO $$
+          DECLARE r record;
+          BEGIN
+            FOR r IN SELECT subname FROM pg_stat_subscription WHERE subname LIKE 'ruoyi%' LOOP
+              BEGIN
+                EXECUTE format('ALTER SUBSCRIPTION %I DISABLE', r.subname);
+                EXECUTE format('ALTER SUBSCRIPTION %I SET (slot_name = NONE)', r.subname);
+                EXECUTE format('DROP SUBSCRIPTION %I', r.subname);
+              EXCEPTION WHEN OTHERS THEN
+                RAISE NOTICE 'cleanup skip %: %', r.subname, SQLERRM;
+              END;
+            END LOOP;
+          END $$;
           SQL
             fi
           }
@@ -328,13 +337,30 @@ jobs:
 
           # 1) 先停掉上一轮的订阅，避免它继续向已消失的本地发布端重试
           psql "$REMOTE_PG_DSN" -v ON_ERROR_STOP=1 <<'SQL'
-          SELECT 'ALTER SUBSCRIPTION ruoyi_local_sub DISABLE'
-          WHERE EXISTS (SELECT 1 FROM pg_subscription WHERE subname='ruoyi_local_sub')\gexec
-          SELECT 'ALTER SUBSCRIPTION ruoyi_local_sub SET (slot_name = NONE)'
-          WHERE EXISTS (SELECT 1 FROM pg_subscription WHERE subname='ruoyi_local_sub')\gexec
-          SELECT 'DROP SUBSCRIPTION ruoyi_local_sub'
-          WHERE EXISTS (SELECT 1 FROM pg_subscription WHERE subname='ruoyi_local_sub')\gexec
+          DO $$
+          DECLARE r record;
+          BEGIN
+            FOR r IN SELECT subname FROM pg_stat_subscription WHERE subname LIKE 'ruoyi%' LOOP
+              BEGIN
+                EXECUTE format('ALTER SUBSCRIPTION %I DISABLE', r.subname);
+                EXECUTE format('ALTER SUBSCRIPTION %I SET (slot_name = NONE)', r.subname);
+                EXECUTE format('DROP SUBSCRIPTION %I', r.subname);
+                RAISE NOTICE 'dropped old subscription %', r.subname;
+              EXCEPTION WHEN OTHERS THEN
+                RAISE NOTICE 'skip old subscription %: %', r.subname, SQLERRM;
+              END;
+            END LOOP;
+          END $$;
           SQL
+
+          # 选一个未被占用的订阅名（旧订阅删不掉时自动换名）
+          SUB_NAME=ruoyi_local_sub
+          for cand in ruoyi_local_sub ruoyi_local_sub2 ruoyi_local_sub3; do
+            n=$(psql "$REMOTE_PG_DSN" -Atc "select count(*) from pg_stat_subscription where subname='${cand}'" 2>/dev/null || echo 1)
+            if [ "${n}" = "0" ]; then SUB_NAME="${cand}"; break; fi
+          done
+          echo "SUB_NAME=${SUB_NAME}" >> "$GITHUB_ENV"
+          echo "订阅名：${SUB_NAME}"
 
           # 2) 从远程库做一次一致性种子
           echo "=== 从远程库导出种子 ==="
@@ -412,6 +438,15 @@ jobs:
           SQL
           echo "✓ 序列已对齐"
 
+          # 4.6) 双方都建好本项目 schema（ruoyi migrate 幂等）：
+          # 逻辑复制的 apply 端（远程库）必须存在同名表，否则本地写入无法回放。
+          echo "=== 本地/远程 schema 初始化（ruoyi migrate）==="
+          ./target/release/ruoyi migrate --pg-dsn "${LOCAL_DSN}" || {
+            echo "LOCALDB_FAIL_REASON=本地 migrate 失败" >> "$GITHUB_ENV"; exit 1; }
+          ./target/release/ruoyi migrate --pg-dsn "${REMOTE_PG_DSN}" || {
+            echo "LOCALDB_FAIL_REASON=远程 migrate 失败" >> "$GITHUB_ENV"; exit 1; }
+          echo "✓ 本地/远程 schema 就绪"
+
           # 5) 发布端：publication + 复制权限
           PGPASSWORD="${LOCAL_PG_PW}" psql -h 127.0.0.1 -p 5432 -U ruoyi -d ruoyi -v ON_ERROR_STOP=1 <<'SQL'
           DROP PUBLICATION IF EXISTS ruoyi_pub;
@@ -434,7 +469,7 @@ jobs:
           END $$;
           SQL
           psql "$REMOTE_PG_DSN" -v ON_ERROR_STOP=1 <<SQL
-          CREATE SUBSCRIPTION ruoyi_local_sub
+          CREATE SUBSCRIPTION ${SUB_NAME}
             CONNECTION 'host=127.0.0.1 port=15432 dbname=ruoyi user=ruoyi password=${LOCAL_PG_PW} sslmode=disable'
             PUBLICATION ruoyi_pub
             WITH (copy_data = false, create_slot = true, enabled = true);
@@ -444,7 +479,7 @@ jobs:
           ok=0
           for i in $(seq 1 90); do
             n=$(PGPASSWORD="${LOCAL_PG_PW}" psql -h 127.0.0.1 -p 5432 -U ruoyi -d ruoyi -Atc \
-              "select count(*) from pg_stat_replication where application_name='ruoyi_local_sub' and state='streaming'" 2>/dev/null || echo 0)
+              "select count(*) from pg_stat_replication where application_name='${SUB_NAME}' and state='streaming'" 2>/dev/null || echo 0)
             if [ "${n}" = "1" ]; then ok=1; break; fi
             sleep 2
           done
