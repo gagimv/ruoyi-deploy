@@ -6,22 +6,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Remote PG reachability and content check
+      - name: Remote PG subscription state
         env:
           REMOTE_PG_DSN: ${{ secrets.REMOTE_PG_DSN }}
         run: |
           set +e
-          python3 -c "
-          import os, urllib.parse
-          u = urllib.parse.urlparse(os.environ['REMOTE_PG_DSN'])
-          print('DSN scheme=%s host=%s port=%s db=%s user=%s passlen=%d' % (u.scheme, u.hostname, u.port, u.path, u.username, len(u.password or '')))
-          "
-          echo "=== psql version ==="
-          timeout 25 psql "$REMOTE_PG_DSN" -Atc "select current_user, current_database(), version()" 2>&1; echo "rc=$?"
-          echo "=== psql tables count ==="
-          timeout 25 psql "$REMOTE_PG_DSN" -Atc "select count(*) from information_schema.tables where table_schema='public'" 2>&1; echo "rc=$?"
-          echo "=== psql subscriptions ==="
-          timeout 25 psql "$REMOTE_PG_DSN" -Atc "select subname, subenabled, subslotname from pg_subscription" 2>&1; echo "rc=$?"
-          echo "=== psql sample tables ==="
-          timeout 25 psql "$REMOTE_PG_DSN" -Atc "select table_name from information_schema.tables where table_schema='public' order by 1 limit 25" 2>&1; echo "rc=$?"
+          echo "=== pg_stat_subscription ==="
+          timeout 25 psql "$REMOTE_PG_DSN" -c "select subname, pid, relid, received_lsn, last_msg_send_time, last_msg_receipt_time, latest_end_lsn, latest_end_time from pg_stat_subscription" 2>&1
+          echo "=== pg_subscription ==="
+          timeout 25 psql "$REMOTE_PG_DSN" -c "select subname, subenabled, subslotname, subconninfo from pg_subscription" 2>&1 | sed -E 's/password=[^ ]+/password=***/g'
+          echo "=== slots ==="
+          timeout 25 psql "$REMOTE_PG_DSN" -c "select slot_name, plugin, active, restart_lsn from pg_replication_slots" 2>&1
+          echo "=== row counts ==="
+          timeout 25 psql "$REMOTE_PG_DSN" -Atc "select 'sys_user='||count(*) from sys_user union all select 'biz_proxy='||count(*) from biz_proxy union all select 'sys_config='||count(*) from sys_config union all select 'biz_agent_task='||count(*) from biz_agent_task" 2>&1
+          echo "=== users ==="
+          timeout 25 psql "$REMOTE_PG_DSN" -Atc "select user_id, user_name, create_time from sys_user order by user_id limit 10" 2>&1
           echo "=== done ==="
