@@ -48,7 +48,7 @@ jobs:
           cd /tmp/backup
           echo "--- sha256 ---"
           SHA=$(awk '{print $1}' remote_appdb_full.dump.sha256)
-          cat part-* > /tmp/full.dump
+          cat backup-parts/part-* > /tmp/full.dump
           echo "${SHA}  /tmp/full.dump" | sha256sum -c -
           echo "--- TOC lines ---"
           cat toc-lines.txt
