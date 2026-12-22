@@ -11,20 +11,19 @@ jobs:
           REMOTE_PG_DSN: ${{ secrets.REMOTE_PG_DSN }}
         run: |
           set +e
-          python3 - <<'PY'
-import socket, time
-for host in ['98.93.250.48']:
-    for port in (22, 80, 443, 8080):
-        s = socket.socket(); s.settimeout(5); t = time.time()
-        try:
-            s.connect((host, port)); print('TCP', host, port, 'OPEN %.2fs' % (time.time()-t))
-        except Exception as e:
-            print('TCP', host, port, 'ERR', type(e).__name__, str(e)[:60])
-        s.close()
-PY
+          python3 -c "
+          import socket, time
+          for port in (22, 80, 443, 8080):
+              s = socket.socket(); s.settimeout(5); t = time.time()
+              try:
+                  s.connect(('98.93.250.48', port)); print('TCP', port, 'OPEN %.2fs' % (time.time()-t))
+              except Exception as e:
+                  print('TCP', port, 'ERR', type(e).__name__, str(e)[:60])
+              s.close()
+          "
           echo "=== psql direct ==="
           timeout 25 psql "$REMOTE_PG_DSN" -Atc "select current_user, current_database(), version()" 2>&1 | head -5
-          echo "=== psql tables ==="
+          echo "=== psql tables count ==="
           timeout 25 psql "$REMOTE_PG_DSN" -Atc "select count(*) from information_schema.tables where table_schema='public'" 2>&1 | head -5
           echo "=== psql subscriptions ==="
           timeout 25 psql "$REMOTE_PG_DSN" -Atc "select subname, subenabled, subslotname from pg_subscription" 2>&1 | head -10
