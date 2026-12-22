@@ -69,6 +69,9 @@ env:
   REMOTE_PG_DSN: ${{ secrets.REMOTE_PG_DSN }}
   TUNNEL_TOKEN: ${{ secrets.TUNNEL_TOKEN }}
   DB_MODE: ${{ inputs.db_mode || 'local' }}
+  # 前端 API 基址（可选，仓库 Variable）：留空 = 同源 /api 经 dev-server 反代；
+  # 设为 https://api.monoi.us.ci 时前端直连独立 API 子域（tunnel ingress api.monoi.us.ci -> 127.0.0.1:8080）。
+  RUOYI_API_BASE: ${{ vars.RUOYI_API_BASE || '' }}
 
 jobs:
   serve:
@@ -710,6 +713,7 @@ jobs:
         env:
           PORT: ${{ env.WEB_LOCAL_PORT }}
           BACKEND_ORIGIN: http://127.0.0.1:8080
+          API_BASE: ${{ env.RUOYI_API_BASE }}
         run: |
           set -euo pipefail
           nohup node dev-server.mjs "${WEB_LOCAL_PORT}" > /tmp/web.log 2>&1 &
@@ -870,7 +874,7 @@ jobs:
             if ! kill -0 "$(cat /tmp/web.pid 2>/dev/null || echo 0)" 2>/dev/null; then
               echo "[$(date +%T)] 前端不在，重启"
               cd "${GITHUB_WORKSPACE}/frontend"
-              PORT="${WEB_LOCAL_PORT}" BACKEND_ORIGIN="http://127.0.0.1:${APP_LOCAL_PORT}" \
+              PORT="${WEB_LOCAL_PORT}" BACKEND_ORIGIN="http://127.0.0.1:${APP_LOCAL_PORT}" API_BASE="${RUOYI_API_BASE:-}" \
                 nohup node dev-server.mjs "${WEB_LOCAL_PORT}" >> /tmp/web.log 2>&1 &
               echo $! > /tmp/web.pid
             fi
