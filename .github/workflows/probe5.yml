@@ -4,30 +4,20 @@ on:
 jobs:
   net:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
-      - name: Remote PG privilege and dump check
+      - name: Try drop old subscription as appuser
         env:
           REMOTE_PG_DSN: ${{ secrets.REMOTE_PG_DSN }}
         run: |
           set +e
-          echo "=== role ==="
-          timeout 25 psql "$REMOTE_PG_DSN" -Atc "select current_user, rolsuper, rolcreaterole, rolcreatedb, rolreplication, rolbypassrls from pg_roles where rolname=current_user" 2>&1
-          echo "=== can create subscription ==="
-          timeout 25 psql "$REMOTE_PG_DSN" -Atc "select pg_has_role(current_user,'pg_create_subscription','MEMBER')" 2>&1
-          echo "=== table owners ==="
-          timeout 25 psql "$REMOTE_PG_DSN" -Atc "select tableowner, count(*) from pg_tables where schemaname='public' group by 1" 2>&1
-          echo "=== stat_subscription ==="
-          timeout 25 psql "$REMOTE_PG_DSN" -Atc "select subname, pid is not null as running from pg_stat_subscription" 2>&1
-          echo "=== pg_dump test ==="
-          timeout 120 pg_dump --no-owner --no-acl --format=custom --file=/tmp/t.dump "$REMOTE_PG_DSN" 2>&1 | tail -5; echo "dump_rc=$?"; ls -la /tmp/t.dump 2>&1
-          echo "=== create sub test ==="
-          timeout 25 psql "$REMOTE_PG_DSN" -v ON_ERROR_STOP=0 <<'SQL' 2>&1
-          DROP SUBSCRIPTION IF EXISTS ruoyi_probe_tmp;
-          CREATE SUBSCRIPTION ruoyi_probe_tmp CONNECTION 'host=127.0.0.1 port=15432 dbname=appdb user=appuser password=x sslmode=disable' PUBLICATION ruoyi_pub WITH (connect=false);
-          SELECT subname FROM pg_stat_subscription WHERE subname='ruoyi_probe_tmp';
-          DROP SUBSCRIPTION ruoyi_probe_tmp;
+          timeout 30 psql "$REMOTE_PG_DSN" -v ON_ERROR_STOP=0 <<'SQL' 2>&1
+          SELECT subname, pid IS NOT NULL AS running FROM pg_stat_subscription;
+          ALTER SUBSCRIPTION ruoyi_local_sub DISABLE;
+          ALTER SUBSCRIPTION ruoyi_local_sub SET (slot_name = NONE);
+          DROP SUBSCRIPTION ruoyi_local_sub;
+          SELECT subname FROM pg_stat_subscription;
           SQL
-          echo "=== create pub test ==="
-          timeout 25 psql "$REMOTE_PG_DSN" -Atc "select count(*) from pg_publication" 2>&1
+          echo "=== after ==="
+          timeout 25 psql "$REMOTE_PG_DSN" -Atc "select subname, pid is not null from pg_stat_subscription" 2>&1
           echo "=== done ==="
