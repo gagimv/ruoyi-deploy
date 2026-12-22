@@ -47,10 +47,11 @@ jobs:
           ls -la /tmp/backup
           cd /tmp/backup
           echo "--- sha256 ---"
-          sha256sum -c remote_appdb_full.dump.sha256
+          SHA=$(awk '{print $1}' remote_appdb_full.dump.sha256)
+          cat part-* > /tmp/full.dump
+          echo "${SHA}  /tmp/full.dump" | sha256sum -c -
           echo "--- TOC lines ---"
           cat toc-lines.txt
-          cat part-* > /tmp/full.dump
           ls -la /tmp/full.dump
           pg_restore --list /tmp/full.dump | wc -l
 
