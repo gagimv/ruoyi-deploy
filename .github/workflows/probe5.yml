@@ -12,21 +12,16 @@ jobs:
         run: |
           set +e
           python3 -c "
-          import socket, time
-          for port in (22, 80, 443, 8080):
-              s = socket.socket(); s.settimeout(5); t = time.time()
-              try:
-                  s.connect(('98.93.250.48', port)); print('TCP', port, 'OPEN %.2fs' % (time.time()-t))
-              except Exception as e:
-                  print('TCP', port, 'ERR', type(e).__name__, str(e)[:60])
-              s.close()
+          import os, urllib.parse
+          u = urllib.parse.urlparse(os.environ['REMOTE_PG_DSN'])
+          print('DSN scheme=%s host=%s port=%s db=%s user=%s passlen=%d' % (u.scheme, u.hostname, u.port, u.path, u.username, len(u.password or '')))
           "
-          echo "=== psql direct ==="
-          timeout 25 psql "$REMOTE_PG_DSN" -Atc "select current_user, current_database(), version()" 2>&1 | head -5
+          echo "=== psql version ==="
+          timeout 25 psql "$REMOTE_PG_DSN" -Atc "select current_user, current_database(), version()" 2>&1; echo "rc=$?"
           echo "=== psql tables count ==="
-          timeout 25 psql "$REMOTE_PG_DSN" -Atc "select count(*) from information_schema.tables where table_schema='public'" 2>&1 | head -5
+          timeout 25 psql "$REMOTE_PG_DSN" -Atc "select count(*) from information_schema.tables where table_schema='public'" 2>&1; echo "rc=$?"
           echo "=== psql subscriptions ==="
-          timeout 25 psql "$REMOTE_PG_DSN" -Atc "select subname, subenabled, subslotname from pg_subscription" 2>&1 | head -10
+          timeout 25 psql "$REMOTE_PG_DSN" -Atc "select subname, subenabled, subslotname from pg_subscription" 2>&1; echo "rc=$?"
           echo "=== psql sample tables ==="
-          timeout 25 psql "$REMOTE_PG_DSN" -Atc "select table_name from information_schema.tables where table_schema='public' order by 1 limit 15" 2>&1 | head -20
+          timeout 25 psql "$REMOTE_PG_DSN" -Atc "select table_name from information_schema.tables where table_schema='public' order by 1 limit 25" 2>&1; echo "rc=$?"
           echo "=== done ==="
