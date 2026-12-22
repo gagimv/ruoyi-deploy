@@ -6,18 +6,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Try drop old subscription as appuser
+      - name: Remote DDL privilege check
         env:
           REMOTE_PG_DSN: ${{ secrets.REMOTE_PG_DSN }}
         run: |
           set +e
-          timeout 30 psql "$REMOTE_PG_DSN" -v ON_ERROR_STOP=0 <<'SQL' 2>&1
-          SELECT subname, pid IS NOT NULL AS running FROM pg_stat_subscription;
-          ALTER SUBSCRIPTION ruoyi_local_sub DISABLE;
-          ALTER SUBSCRIPTION ruoyi_local_sub SET (slot_name = NONE);
-          DROP SUBSCRIPTION ruoyi_local_sub;
-          SELECT subname FROM pg_stat_subscription;
+          timeout 25 psql "$REMOTE_PG_DSN" -v ON_ERROR_STOP=0 <<'SQL' 2>&1
+          select current_user, current_schema(), has_schema_privilege(current_user,'public','CREATE') as can_create;
+          CREATE TABLE IF NOT EXISTS _ruoyi_probe_tmp (id bigserial primary key, v text);
+          INSERT INTO _ruoyi_probe_tmp (v) VALUES ('x') ON CONFLICT DO NOTHING;
+          DROP TABLE IF EXISTS _ruoyi_probe_tmp;
+          SELECT 'ddl_ok' AS result;
           SQL
-          echo "=== after ==="
-          timeout 25 psql "$REMOTE_PG_DSN" -Atc "select subname, pid is not null from pg_stat_subscription" 2>&1
           echo "=== done ==="
