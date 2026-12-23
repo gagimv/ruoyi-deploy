@@ -776,16 +776,20 @@ jobs:
         run: |
           set +e +o pipefail
           REPO="${GITHUB_REPOSITORY}"
-          CUTOFF=$(date -u -d '2 days ago' +%s)
+          # 只保留最新 2 条（当前轮 + 可能的清理轮），随后 Queue successor 入队 1 条 → 总数 ≤ 3
           gh api "repos/${REPO}/actions/runs?per_page=100" \
-            --jq '.workflow_runs[] | select(.status=="completed") | "\(.id) \(.created_at)"' 2>/dev/null \
-          | while read -r id created; do
+            --jq '.workflow_runs | sort_by(.created_at) | reverse | .[] | "\(.id) \(.status)"' 2>/dev/null \
+            > /tmp/runs.txt
+          n=0
+          while read -r id status; do
             [ -z "$id" ] && continue
-            [ "$id" = "${GITHUB_RUN_ID}" ] && continue
-            TS=$(date -u -d "$created" +%s 2>/dev/null || echo 0)
-            [ "$TS" -lt "$CUTOFF" ] && gh api -X DELETE "repos/${REPO}/actions/runs/${id}" >/dev/null 2>&1
-          done
-          echo "✓ old runs pruned"
+            n=$((n + 1))
+            [ "$n" -le 2 ] && continue
+            if [ "$status" = "completed" ]; then
+              gh api -X DELETE "repos/${REPO}/actions/runs/${id}" >/dev/null 2>&1
+            fi
+          done < /tmp/runs.txt
+          echo "✓ old runs pruned (keep newest 2, successor will be 3rd)"
           exit 0
 
       - name: Queue successor run
