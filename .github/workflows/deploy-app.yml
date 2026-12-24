@@ -105,6 +105,26 @@ jobs:
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" 2>/dev/null || true
           echo "=== after ==="; df -h / | tail -1
 
+      - name: Tune apt mirrors (fast)
+        # GitHub runner 默认把 azure.archive.ubuntu.com 排第一，实测只有 ~70KB/s，
+        # 装 libreoffice 等大包会超时并留下孤儿 apt-get 进程占住 dpkg 锁；
+        # 这里切到实测更快的镜像（osuosl / us.archive / archive），并保留 security。
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          if [ -f /etc/apt/apt-mirrors.txt ]; then
+            sudo cp /etc/apt/apt-mirrors.txt /tmp/apt-mirrors.bak 2>/dev/null || true
+            printf '%s\n' \
+              $'http://ftp.osuosl.org/pub/ubuntu/\tpriority:1' \
+              $'http://us.archive.ubuntu.com/ubuntu/\tpriority:2' \
+              $'http://archive.ubuntu.com/ubuntu/\tpriority:3' \
+              $'http://security.ubuntu.com/ubuntu/\tpriority:4' \
+              | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
+            echo "✓ apt mirrors 已切换为 osuosl/us.archive/archive"
+          else
+            echo "未检测到 /etc/apt/apt-mirrors.txt，跳过镜像调整"
+          fi
+
       - name: Validate configuration
         run: |
           set -uo pipefail
