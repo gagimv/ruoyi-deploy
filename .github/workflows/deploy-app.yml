@@ -5,8 +5,8 @@ name: ruoyi-always-on
 #   - 单个 job 上限 350 分钟；结束前用 workflow_dispatch 排入"接棒轮"，无缝续命。
 #   - keepalive 每 30s 探活 /health + PG + tunnel + 前端 + ProxyCat，进程崩了自动拉起。
 #   - 新轮（successor）的 app 就绪后，老轮主动退位，避免两套服务争端口/内存。
-#   - 公网入口用 Cloudflare Quick Tunnel（trycloudflare.com），零凭据；
-#     若配置了 TUNNEL_TOKEN secret 则自动改用固定 Tunnel（同时用于远程库回连 pg.monoi.us.ci）。
+#   - Web 公网入口始终用 Cloudflare Quick Tunnel（trycloudflare.com），访问更快；
+#     若配置了 TUNNEL_TOKEN secret，固定 Tunnel 仅用于远程库回连 pg.monoi.us.ci。
 #   - 出站代理：启动 ProxyCat 代理池（面板 + 本地代理端口），ruoyi 目标流量经它出站
 #     （biz_proxy 代理池为空时回退 RUOYI_GLOBAL_PROXY / biz.egress.global_proxy）。
 #   - 数据层：仿照 yjs20iihsw-main，runner 上起 docker PostgreSQL（wal_level=logical），
@@ -141,34 +141,37 @@ jobs:
         run: |
           set -euo pipefail
           [ -n "${TUNNEL_TOKEN:-}" ] && echo "::add-mask::${TUNNEL_TOKEN}"
+          # Web 公网入口始终使用 Quick Tunnel（trycloudflare.com，公共边缘节点，访问更快）。
+          # 固定 Tunnel 只保留给远程库逻辑复制回连：pg.monoi.us.ci -> tcp://localhost:5432。
           if [ -n "${TUNNEL_TOKEN:-}" ]; then
-            echo "模式：固定 Tunnel（TUNNEL_TOKEN）"
-            # 固定 Tunnel 的 ingress 由 Cloudflare 后台配置：
-            #   pg.monoi.us.ci -> tcp://localhost:5432   （远程库订阅回连本地 publisher）
-            #   Web 入口域名   -> http://localhost:8787   （前端 dev-server，/api 反代到后端）
+            echo "固定 Tunnel 仅用于远程库回连（pg.monoi.us.ci -> 本地 5432）"
             nohup cloudflared tunnel --no-autoupdate run --token "${TUNNEL_TOKEN}" \
-              > /tmp/tunnel.log 2>&1 &
-            echo $! > /tmp/tunnel.pid
-            echo "PUBLIC_URL=已配置固定 Tunnel（域名见 Cloudflare 后台）" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "模式：Quick Tunnel（临时域名，每次接棒会变化）"
-            # --url 指向前端；前端 dev-server 已把 /api 反代到本地后端。
-            nohup cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:${WEB_LOCAL_PORT}" \
-              > /tmp/tunnel.log 2>&1 &
-            echo $! > /tmp/tunnel.pid
+              > /tmp/fixed-tunnel.log 2>&1 &
+            echo $! > /tmp/fixed-tunnel.pid
           fi
+          echo "Web 入口：Quick Tunnel（trycloudflare.com）"
+          # --url 指向前端；前端 dev-server 已把 /api 反代到本地后端（同源，无跨域固定域名慢链路）。
+          nohup cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:${WEB_LOCAL_PORT}" \
+            > /tmp/tunnel.log 2>&1 &
+          echo $! > /tmp/tunnel.pid
           ok=0
           url=""
           for i in $(seq 1 60); do
             if ! kill -0 "$(cat /tmp/tunnel.pid)" 2>/dev/null; then
               echo "::error::tunnel 进程退出"; tail -30 /tmp/tunnel.log; exit 1; fi
             url=$(grep -oE 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' /tmp/tunnel.log | head -1 || true)
-            if [ -n "${TUNNEL_TOKEN:-}" ]; then
-              if grep -qiE 'connection|registered|tunnel.*connected' /tmp/tunnel.log; then ok=1; break; fi
-            elif [ -n "${url}" ]; then ok=1; break; fi
+            if [ -n "${url}" ]; then ok=1; break; fi
             sleep 2
           done
           [ "${ok}" -eq 1 ] || { echo "::warning::tunnel 未在 120s 内报告就绪，继续服务"; }
+          if [ -n "${TUNNEL_TOKEN:-}" ]; then
+            fok=0
+            for i in $(seq 1 30); do
+              if grep -qiE 'connection|registered|tunnel.*connected' /tmp/fixed-tunnel.log 2>/dev/null; then fok=1; break; fi
+              sleep 2
+            done
+            [ "${fok}" -eq 1 ] || echo "::warning::固定 Tunnel 未在 60s 内报告就绪（远程库回连可能稍后才建立）"
+          fi
           if [ -n "${url}" ]; then
             echo "PUBLIC_URL=${url}" >> "$GITHUB_ENV"
             # 临时公网域名不是凭据，就是要给人访问的入口，不做 mask（mask 会显示成 ***）。
@@ -176,13 +179,14 @@ jobs:
             echo "" >> "$GITHUB_STEP_SUMMARY"
             echo "**${url}**" >> "$GITHUB_STEP_SUMMARY"
             echo "" >> "$GITHUB_STEP_SUMMARY"
-            echo "每次接棒轮会换一个新域名；如需固定域名，配置 TUNNEL_TOKEN secret。" >> "$GITHUB_STEP_SUMMARY"
+            echo "Web 入口为 Quick Tunnel（trycloudflare.com）；每次接棒轮会换一个新域名。" >> "$GITHUB_STEP_SUMMARY"
+            echo "固定 Tunnel 仅用于远程库回连（pg.monoi.us.ci）。" >> "$GITHUB_STEP_SUMMARY"
             echo ""
             echo "=========================================================="
             echo "  ✓ 公网入口：${url}"
             echo "  在本次 run 页面的 Summary 面板也能看到（可点击）"
             echo "=========================================================="
-          elif [ -z "${TUNNEL_TOKEN:-}" ]; then
+          else
             echo "## ruoyi 公网入口" >> "$GITHUB_STEP_SUMMARY"
             echo "Quick Tunnel 域名见本次 run 日志（grep trycloudflare.com）。" >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -882,15 +886,17 @@ jobs:
                 nohup node dev-server.mjs "${WEB_LOCAL_PORT}" >> /tmp/web.log 2>&1 &
               echo $! > /tmp/web.pid
             fi
-            # tunnel 自愈
+            # Web Quick Tunnel 自愈（trycloudflare.com）
             if ! kill -0 "$(cat /tmp/tunnel.pid 2>/dev/null || echo 0)" 2>/dev/null; then
-              echo "[$(date +%T)] tunnel 不在，重启"
-              if [ -n "${TUNNEL_TOKEN:-}" ]; then
-                nohup cloudflared tunnel --no-autoupdate run --token "${TUNNEL_TOKEN}" >> /tmp/tunnel.log 2>&1 &
-              else
-                nohup cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:${WEB_LOCAL_PORT}" >> /tmp/tunnel.log 2>&1 &
-              fi
+              echo "[$(date +%T)] Web Quick Tunnel 不在，重启"
+              nohup cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:${WEB_LOCAL_PORT}" >> /tmp/tunnel.log 2>&1 &
               echo $! > /tmp/tunnel.pid
+            fi
+            # 固定 Tunnel 自愈（仅远程库回连 pg.monoi.us.ci）
+            if [ -n "${TUNNEL_TOKEN:-}" ] && ! kill -0 "$(cat /tmp/fixed-tunnel.pid 2>/dev/null || echo 0)" 2>/dev/null; then
+              echo "[$(date +%T)] 固定 Tunnel 不在，重启"
+              nohup cloudflared tunnel --no-autoupdate run --token "${TUNNEL_TOKEN}" >> /tmp/fixed-tunnel.log 2>&1 &
+              echo $! > /tmp/fixed-tunnel.pid
             fi
             # ProxyCat 自愈
             if [ ! -f /tmp/proxycat-disabled ] && ! kill -0 "$(cat /tmp/proxycat.pid 2>/dev/null || echo 0)" 2>/dev/null; then
@@ -910,7 +916,7 @@ jobs:
               echo "[$(date +%T)] 检测到 successor，退位倒计时 $((2-RETIRE_COUNT))"
               if [ "$RETIRE_COUNT" -ge 2 ]; then
                 echo "[$(date +%T)] successor 已接管，老轮退出并释放端口"
-                for pf in /tmp/api.pid /tmp/web.pid /tmp/tunnel.pid /tmp/proxycat.pid /tmp/pg-access.pid; do
+                for pf in /tmp/api.pid /tmp/web.pid /tmp/tunnel.pid /tmp/fixed-tunnel.pid /tmp/proxycat.pid /tmp/pg-access.pid; do
                   [ -f "$pf" ] && kill -TERM "$(cat "$pf" 2>/dev/null || echo 0)" 2>/dev/null || true
                 done
                 [ -n "${PG_CONTAINER}" ] && docker stop "${PG_CONTAINER}" >/dev/null 2>&1 || true
