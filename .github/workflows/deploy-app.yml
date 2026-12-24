@@ -6,7 +6,7 @@ name: ruoyi-always-on
 #   - keepalive 每 30s 探活 /health + PG + tunnel + 前端 + ProxyCat，进程崩了自动拉起。
 #   - 新轮（successor）的 app 就绪后，老轮主动退位，避免两套服务争端口/内存。
 #   - Web 公网入口始终用 Cloudflare Quick Tunnel（trycloudflare.com），访问更快；
-#     若配置了 TUNNEL_TOKEN secret，固定 Tunnel 仅用于远程库回连 pg.monoi.us.ci。
+#     若配置了 TUNNEL_TOKEN secret，固定 Tunnel 仅用于远程库回连（主机名见 Secrets，日志已脱敏）。
 #   - 出站代理：启动 ProxyCat 代理池（面板 + 本地代理端口），ruoyi 目标流量经它出站
 #     （biz_proxy 代理池为空时回退 RUOYI_GLOBAL_PROXY / biz.egress.global_proxy）。
 #   - 数据层：仿照 yjs20iihsw-main，runner 上起 docker PostgreSQL（wal_level=logical），
@@ -65,12 +65,12 @@ env:
   PROXYCAT_LOCAL_PORT: "1080"
   PROXYCAT_PANEL_PORT: "5001"
   PROXYCAT_PANEL_HOST: ${{ secrets.PROXYCAT_PANEL_HOST }}
-  # ---- 远程库 + Cloudflare Tunnel（远程库经 pg.monoi.us.ci -> pg-access -> 本地 5432 回连） ----
+  # ---- 远程库 + Cloudflare Tunnel（远程库经固定 Tunnel 主机名 -> pg-access -> 本地 5432 回连） ----
   REMOTE_PG_DSN: ${{ secrets.REMOTE_PG_DSN }}
   TUNNEL_TOKEN: ${{ secrets.TUNNEL_TOKEN }}
   DB_MODE: ${{ inputs.db_mode || 'local' }}
   # 前端 API 基址（可选，仓库 Variable）：留空 = 同源 /api 经 dev-server 反代；
-  # 设为 https://api.monoi.us.ci 时前端直连独立 API 子域（tunnel ingress api.monoi.us.ci -> 127.0.0.1:8080）。
+  # 设为独立 API 子域（https://api.<your-domain>）时前端直连（tunnel ingress -> 127.0.0.1:8080）。
   RUOYI_API_BASE: ${{ vars.RUOYI_API_BASE || '' }}
 
 jobs:
@@ -118,7 +118,7 @@ jobs:
           fi
           [ -n "${PROXYCAT_TOKEN:-}" ] && echo "✓ PROXYCAT_TOKEN 已配置（面板令牌）" || echo "::warning::未配置 PROXYCAT_TOKEN：将使用随机临时令牌启动 ProxyCat 面板"
           if [ -n "${TUNNEL_TOKEN:-}" ]; then
-            echo "✓ TUNNEL_TOKEN 已配置（固定 Tunnel：公网入口 + 远程库回连 pg.monoi.us.ci）"
+            echo "✓ TUNNEL_TOKEN 已配置（固定 Tunnel：远程库回连）"
           else
             echo "::warning::未配置 TUNNEL_TOKEN：公网入口使用 Quick Tunnel；远程逻辑复制订阅不可用（远程库无法回连本地 publisher）"
           fi
@@ -142,9 +142,9 @@ jobs:
           set -euo pipefail
           [ -n "${TUNNEL_TOKEN:-}" ] && echo "::add-mask::${TUNNEL_TOKEN}"
           # Web 公网入口始终使用 Quick Tunnel（trycloudflare.com，公共边缘节点，访问更快）。
-          # 固定 Tunnel 只保留给远程库逻辑复制回连：pg.monoi.us.ci -> tcp://localhost:5432。
+          # 固定 Tunnel 只保留给远程库逻辑复制回连：固定 Tunnel 主机名 -> tcp://localhost:5432。
           if [ -n "${TUNNEL_TOKEN:-}" ]; then
-            echo "固定 Tunnel 仅用于远程库回连（pg.monoi.us.ci -> 本地 5432）"
+            echo "固定 Tunnel 仅用于远程库回连（主机名已脱敏 -> 本地 5432）"
             nohup cloudflared tunnel --no-autoupdate run --token "${TUNNEL_TOKEN}" \
               > /tmp/fixed-tunnel.log 2>&1 &
             echo $! > /tmp/fixed-tunnel.pid
@@ -180,7 +180,7 @@ jobs:
             echo "**${url}**" >> "$GITHUB_STEP_SUMMARY"
             echo "" >> "$GITHUB_STEP_SUMMARY"
             echo "Web 入口为 Quick Tunnel（trycloudflare.com）；每次接棒轮会换一个新域名。" >> "$GITHUB_STEP_SUMMARY"
-            echo "固定 Tunnel 仅用于远程库回连（pg.monoi.us.ci）。" >> "$GITHUB_STEP_SUMMARY"
+            echo "固定 Tunnel 仅用于远程库回连（主机名已脱敏）。" >> "$GITHUB_STEP_SUMMARY"
             echo ""
             echo "=========================================================="
             echo "  ✓ 公网入口：${url}"
@@ -317,7 +317,7 @@ jobs:
 
           # 失败时把远程订阅清掉，避免它继续指向已经消失的本地发布端；
           # 步骤本身 continue-on-error，app 会退回本地空库继续服务。
-          # 注意：appuser 不是 superuser，读不了 pg_subscription（含口令），
+          # 注意：远程库账号不是 superuser，读不了 pg_subscription（含口令），
           # 只能通过 pg_stat_subscription 列出订阅名，再逐条用 DO/EXCEPTION 兜底清理。
           cleanup() {
             rc=$?
@@ -463,7 +463,7 @@ jobs:
             'grep -q "^host replication all 127.0.0.1/32" "$PGDATA/pg_hba.conf" || echo "host replication all 127.0.0.1/32 scram-sha-256" >> "$PGDATA/pg_hba.conf"'
           PGPASSWORD="${LOCAL_PG_PW}" psql -h 127.0.0.1 -p 5432 -U ruoyi -d postgres -c "select pg_reload_conf();" >/dev/null
 
-          # 6) 远程订阅：通过 pg.monoi.us.ci -> pg-access -> 本地 5432
+          # 6) 远程订阅：通过固定 Tunnel 主机名 -> pg-access -> 本地 5432
           echo "=== 在远程库建立订阅 ==="
           psql "$REMOTE_PG_DSN" -v ON_ERROR_STOP=1 <<'SQL'
           DO $$
@@ -892,7 +892,7 @@ jobs:
               nohup cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:${WEB_LOCAL_PORT}" >> /tmp/tunnel.log 2>&1 &
               echo $! > /tmp/tunnel.pid
             fi
-            # 固定 Tunnel 自愈（仅远程库回连 pg.monoi.us.ci）
+            # 固定 Tunnel 自愈（仅远程库回连，主机名已脱敏）
             if [ -n "${TUNNEL_TOKEN:-}" ] && ! kill -0 "$(cat /tmp/fixed-tunnel.pid 2>/dev/null || echo 0)" 2>/dev/null; then
               echo "[$(date +%T)] 固定 Tunnel 不在，重启"
               nohup cloudflared tunnel --no-autoupdate run --token "${TUNNEL_TOKEN}" >> /tmp/fixed-tunnel.log 2>&1 &
