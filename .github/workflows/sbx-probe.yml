@@ -18,45 +18,33 @@ jobs:
           ref: main
           ssh-key: ${{ secrets.RUOYI_DEPLOY_KEY }}
           persist-credentials: false
-      - name: Diagnose sandbox Dockerfile build and run
+      - name: Verify fixed sandbox build and runtime-equivalent isolation
         run: |
-          set +e
-          echo "=== file encoding ==="
-          file Dockerfile.sandbox || true
-          head -c 120 Dockerfile.sandbox | od -c | head -n 4
-          echo "=== BUILD CRLF AS-IS ==="
-          timeout 600 docker build --progress=plain -f Dockerfile.sandbox -t sbx-crlf . > /tmp/build-crlf.log 2>&1
-          RC_CRLF=$?
-          echo "RC_CRLF=$RC_CRLF"
-          tail -n 45 /tmp/build-crlf.log
-          if [ "$RC_CRLF" -ne 0 ]; then
-            echo "=== BUILD LF NORMALIZED ==="
-            tr -d '\r' < Dockerfile.sandbox > /tmp/Dockerfile.sbx-lf
-            timeout 900 docker build --progress=plain -f /tmp/Dockerfile.sbx-lf -t sbx-lf /tmp > /tmp/build-lf.log 2>&1
-            RC_LF=$?
-            # build context must include Dockerfile only (it copies nothing from context)
-            echo "RC_LF=$RC_LF"
-            tail -n 60 /tmp/build-lf.log
-          else
-            RC_LF=0
-            docker tag sbx-crlf sbx-lf
-          fi
-          if [ "$RC_LF" -eq 0 ]; then
-            echo "=== TOOL BINARIES CHECK (uid 10001, read-only, HOME=/tmp) ==="
-            docker run --rm --network bridge --cap-drop ALL --cap-add NET_RAW \
-              --security-opt no-new-privileges:true --read-only \
-              --tmpfs /tmp:rw,nosuid,nodev,size=512m,mode=1777 \
-              -e HOME=/tmp --user 10001:10001 sbx-lf \
-              bash -c 'id; echo HOME=$HOME; for b in nmap sqlmap nikto gobuster chromium curl python3 nuclei masscan; do printf "%s=" "$b"; command -v "$b" || echo MISSING; done; nmap --version | head -n 1' 2>&1
-            echo "RC_TOOLS=$?"
-            mkdir -p /tmp/sbx-host-data
-            chmod -R a+rwX /tmp/sbx-host-data
-            docker run --rm --network bridge --cap-drop ALL --cap-add NET_RAW \
-              --security-opt no-new-privileges:true --read-only \
-              --tmpfs /tmp:rw,nosuid,nodev,size=512m,mode=1777 \
-              -e HOME=/tmp --user 10001:10001 \
-              -v /tmp/sbx-host-data:/workspace -w /workspace \
-              sbx-lf bash -c 'touch /workspace/.probe && rm -f /workspace/.probe && echo WORKSPACE_WRITE_OK && curl -fsS -m 8 -o /dev/null -w "HTTP_OUT=%{http_code}\n" https://example.com' 2>&1
-            echo "RC_RUN=$?"
-            ls -la /tmp/sbx-host-data
-          fi
+          set -uo pipefail
+          echo "=== BUILD FIXED Dockerfile.sandbox ==="
+          timeout 900 docker build --progress=plain -f Dockerfile.sandbox -t ruoyi-sandbox:local . > /tmp/build.log 2>&1
+          RC_BUILD=$?
+          echo "RC_BUILD=$RC_BUILD"
+          if [ "$RC_BUILD" -ne 0 ]; then tail -n 60 /tmp/build.log; exit 1; fi
+          tail -n 8 /tmp/build.log
+          echo "=== START LONG-RUNNING CONTAINER (exact sandbox.rs flags) ==="
+          HOST_DIR=/tmp/sbx-verify-data/tasks/999999
+          mkdir -p "$HOST_DIR" && chmod 0777 "$HOST_DIR"
+          docker network inspect ruoyi-sandbox-net >/dev/null 2>&1 || docker network create ruoyi-sandbox-net
+          docker rm -f ruoyi-sbx-selftest >/dev/null 2>&1 || true
+          docker run -d --init --name ruoyi-sbx-selftest --network ruoyi-sandbox-net \
+            --cap-drop ALL --cap-add NET_RAW --security-opt no-new-privileges:true --read-only \
+            --tmpfs /tmp:rw,nosuid,nodev,size=512m,mode=1777 \
+            --tmpfs /var/tmp:rw,nosuid,nodev,size=256m,mode=1777 \
+            --tmpfs /run:rw,nosuid,nodev,size=64m,mode=755 \
+            --tmpfs /root:rw,nosuid,nodev,size=512m,mode=0700 \
+            --memory 2g --pids-limit 512 --cpus 2 --ulimit core=0 \
+            --user 10001:10001 -v "$HOST_DIR:/workspace" -w /workspace -e HOME=/tmp \
+            ruoyi-sandbox:local sleep infinity
+          echo "RC_RUN=$?"
+          echo "=== DOCKER EXEC (bash -lc, exact sandbox.rs exec path) ==="
+          docker exec -i ruoyi-sbx-selftest bash -lc 'set -e; id -u | grep -q "^10001$"; for b in nmap sqlmap nikto gobuster chromium curl python3; do command -v "$b" >/dev/null || { echo "MISSING $b"; exit 12; }; done; command -v nuclei || echo "nuclei optional (added via derived layer in deploy)"; echo TOOLS_OK; touch /workspace/.probe && rm -f /workspace/.probe && echo WORKSPACE_WRITE_OK; nmap --version | head -n 1; nikto -Version 2>&1 | head -n 2; curl -fsS -m 10 -o /dev/null -w "HTTP_OUT=%{http_code}\n" https://example.com'
+          RC_EXEC=$?
+          echo "RC_EXEC=$RC_EXEC"
+          docker rm -f ruoyi-sbx-selftest >/dev/null 2>&1 || true
+          [ "$RC_EXEC" -eq 0 ] && echo "SBX_PROBE_ALL_PASS" || { echo "SBX_PROBE_EXEC_FAIL"; exit 1; }
