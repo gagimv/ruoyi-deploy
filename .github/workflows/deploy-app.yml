@@ -58,6 +58,17 @@ env:
   # 初始管理员账号/密码来自仓库 Secrets（不再在代码或页面里暴露默认口令）
   RUOYI_ADMIN_USERNAME: ${{ secrets.RUOYI_ADMIN_USERNAME }}
   RUOYI_ADMIN_PASSWORD: ${{ secrets.RUOYI_ADMIN_PASSWORD }}
+  # ---- 持久化密钥（仓库 Secrets，自动打码）与严格运行参数 ----
+  RUOYI_JWT_SECRET: ${{ secrets.RUOYI_JWT_SECRET }}
+  RUOYI_DATA_KEY: ${{ secrets.RUOYI_DATA_KEY }}
+  # 同源严格 CORS（空值=不放开跨源预检；前端统一经 dev-server /api 反代，禁止生产使用 *）
+  RUOYI_CORS_ORIGINS: ""
+  # 部署形态标记：Runner + Quick Tunnel 无公网裸端口入站（供监听器/OAST 能力边界判断）
+  RUOYI_DEPLOY_MODE: "runner-tunnel"
+  RUOYI_SANDBOX_IMAGE: "ruoyi-sandbox:local"
+  RUOYI_SANDBOX_USER: "10001:10001"
+  # 默认关闭，由下方沙箱镜像构建与隔离自检通过后动态写入 true（绝不盲目开启缺工具的沙箱）
+  RUOYI_SANDBOX_ENABLED: "false"
   # 宿主工具预装与 Web 端「一键安装」：按 assets/hostenv_recipes.json 的固定配方执行
   RUOYI_ALLOW_INSTALL: "true"
   # ---- ProxyCat 代理池（出站代理；公开仓库里端口不是凭据，令牌来自 Secrets） ----
@@ -128,7 +139,7 @@ jobs:
       - name: Validate configuration
         run: |
           set -uo pipefail
-          for v in "${PROXYCAT_TOKEN:-}" "${REMOTE_PG_DSN:-}" "${TUNNEL_TOKEN:-}" "${PROXYCAT_PANEL_HOST:-}"; do
+          for v in "${PROXYCAT_TOKEN:-}" "${REMOTE_PG_DSN:-}" "${TUNNEL_TOKEN:-}" "${PROXYCAT_PANEL_HOST:-}" "${RUOYI_JWT_SECRET:-}" "${RUOYI_DATA_KEY:-}"; do
             [ -n "$v" ] && echo "::add-mask::$v"
           done
           # DSN 主机名单独打码（公开仓库日志）
@@ -194,6 +205,7 @@ jobs:
           fi
           if [ -n "${url}" ]; then
             echo "PUBLIC_URL=${url}" >> "$GITHUB_ENV"
+            echo "RUOYI_PUBLIC_BASE_URL=${url}" >> "$GITHUB_ENV"
             # 临时公网域名不是凭据，就是要给人访问的入口，不做 mask（mask 会显示成 ***）。
             echo "## ruoyi 公网入口（点击即可访问）" >> "$GITHUB_STEP_SUMMARY"
             echo "" >> "$GITHUB_STEP_SUMMARY"
@@ -635,6 +647,60 @@ jobs:
             echo "${COUNTS}"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Apply strict scope and runtime settings
+        run: |
+          set -euo pipefail
+          DSN="${APP_PG_DSN:-$PG_DSN}"
+          psql "$DSN" -v ON_ERROR_STOP=1 <<'SQL'
+          INSERT INTO sys_config (config_key, config_name, config_value, config_type, update_by, update_time, remark) VALUES
+            ('biz.scope.enforce', '范围强制开关', 'true', 'N', 'deploy', now()::text, '线上严格模式：仅批准 scope 可发包；任务初始目标由创建接口自动 approved'),
+            ('biz.scope.auto_approve', '范围自动审批', 'off', 'N', 'deploy', now()::text, 'Agent 自申请范围仅落 pending，需运营者审批'),
+            ('biz.deploy.mode', '部署形态', 'runner-tunnel', 'N', 'deploy', now()::text, 'Runner + Quick Tunnel 无公网裸端口入站')
+          ON CONFLICT (config_key) DO UPDATE SET config_value = EXCLUDED.config_value, update_by = EXCLUDED.update_by, update_time = EXCLUDED.update_time;
+          SQL
+          echo "✓ 已写入 biz.scope.enforce=true、biz.scope.auto_approve=off、biz.deploy.mode=runner-tunnel"
+
+      - name: Build sandbox image and run isolation self-check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DATA_DIR: ${{ env.DATA_DIR }}
+        run: |
+          set -uo pipefail
+          SBX_IMAGE="ruoyi-sandbox:local"
+          SBX_OK=0
+          mkdir -p "${DATA_DIR}"
+          echo "=== 构建基础沙箱镜像（Debian + nmap/sqlmap/nikto/gobuster/chromium 等预装工具）==="
+          if docker build -f Dockerfile.sandbox -t ruoyi-sandbox:base .; then
+            mkdir -p /tmp/sbx-derive
+            NUCLEI_URL=$(curl -fsSL -m 20 -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
+              https://api.github.com/repos/projectdiscovery/nuclei/releases/latest 2>/dev/null \
+              | python3 -c "import sys,json; d=json.load(sys.stdin); print(next((a['browser_download_url'] for a in d.get('assets',[]) if a.get('name','').endswith('_linux_amd64.zip')), ''))" 2>/dev/null || echo "")
+            if [ -n "${NUCLEI_URL}" ] && curl -fsSL -m 120 -o /tmp/sbx-derive/nuclei.zip "${NUCLEI_URL}" && unzip -o -q /tmp/sbx-derive/nuclei.zip nuclei -d /tmp/sbx-derive; then
+              chmod 0755 /tmp/sbx-derive/nuclei
+              printf 'FROM ruoyi-sandbox:base\nUSER root\nCOPY nuclei /usr/local/bin/nuclei\nRUN chmod 0755 /usr/local/bin/nuclei\nUSER 10001:10001\n' > /tmp/sbx-derive/Dockerfile
+              docker build -t "${SBX_IMAGE}" /tmp/sbx-derive || docker tag ruoyi-sandbox:base "${SBX_IMAGE}"
+            else
+              docker tag ruoyi-sandbox:base "${SBX_IMAGE}"
+              echo "::warning::nuclei 附加下载跳过或失败，沙箱镜像使用基础预装工具集"
+            fi
+            chmod -R a+rwX "${DATA_DIR}" 2>/dev/null || sudo chmod -R a+rwX "${DATA_DIR}" || true
+            if timeout 180 docker run --rm --network bridge --cap-drop ALL --cap-add NET_RAW \
+              --security-opt no-new-privileges:true --read-only \
+              --tmpfs /tmp:rw,nosuid,nodev,size=512m,mode=1777 \
+              -e HOME=/tmp --user 10001:10001 \
+              -v "${DATA_DIR}:/workspace" -w /workspace \
+              "${SBX_IMAGE}" bash -c 'id -u | grep -q "^10001$" && for b in nmap sqlmap nikto gobuster chromium curl python3; do command -v "$b" >/dev/null || exit 12; done && touch /workspace/.sbx_probe && rm -f /workspace/.sbx_probe && nmap --version | head -n 1'; then
+              SBX_OK=1
+            fi
+          fi
+          if [ "${SBX_OK}" -eq 1 ]; then
+            echo "RUOYI_SANDBOX_ENABLED=true" >> "$GITHUB_ENV"
+            echo "✓ 沙箱镜像构建与隔离自检通过，已启用 RUOYI_SANDBOX_ENABLED=true"
+          else
+            echo "RUOYI_SANDBOX_ENABLED=false" >> "$GITHUB_ENV"
+            echo "::warning::沙箱镜像构建或自检未通过，保持 RUOYI_SANDBOX_ENABLED=false（不影响主服务与 API 可用性）"
+          fi
 
       - name: Start ruoyi API
         env:
