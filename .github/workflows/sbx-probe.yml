@@ -1,0 +1,62 @@
+name: sbx-probe
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: sbx-probe-only
+  cancel-in-progress: true
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          repository: gagimv/ruoyi
+          ref: main
+          ssh-key: ${{ secrets.RUOYI_DEPLOY_KEY }}
+          persist-credentials: false
+      - name: Diagnose sandbox Dockerfile build and run
+        run: |
+          set +e
+          echo "=== file encoding ==="
+          file Dockerfile.sandbox || true
+          head -c 120 Dockerfile.sandbox | od -c | head -n 4
+          echo "=== BUILD CRLF AS-IS ==="
+          timeout 600 docker build --progress=plain -f Dockerfile.sandbox -t sbx-crlf . > /tmp/build-crlf.log 2>&1
+          RC_CRLF=$?
+          echo "RC_CRLF=$RC_CRLF"
+          tail -n 45 /tmp/build-crlf.log
+          if [ "$RC_CRLF" -ne 0 ]; then
+            echo "=== BUILD LF NORMALIZED ==="
+            tr -d '\r' < Dockerfile.sandbox > /tmp/Dockerfile.sbx-lf
+            timeout 900 docker build --progress=plain -f /tmp/Dockerfile.sbx-lf -t sbx-lf /tmp > /tmp/build-lf.log 2>&1
+            RC_LF=$?
+            # build context must include Dockerfile only (it copies nothing from context)
+            echo "RC_LF=$RC_LF"
+            tail -n 60 /tmp/build-lf.log
+          else
+            RC_LF=0
+            docker tag sbx-crlf sbx-lf
+          fi
+          if [ "$RC_LF" -eq 0 ]; then
+            echo "=== TOOL BINARIES CHECK (uid 10001, read-only, HOME=/tmp) ==="
+            docker run --rm --network bridge --cap-drop ALL --cap-add NET_RAW \
+              --security-opt no-new-privileges:true --read-only \
+              --tmpfs /tmp:rw,nosuid,nodev,size=512m,mode=1777 \
+              -e HOME=/tmp --user 10001:10001 sbx-lf \
+              bash -c 'id; echo HOME=$HOME; for b in nmap sqlmap nikto gobuster chromium curl python3 nuclei masscan; do printf "%s=" "$b"; command -v "$b" || echo MISSING; done; nmap --version | head -n 1' 2>&1
+            echo "RC_TOOLS=$?"
+            mkdir -p /tmp/sbx-host-data
+            chmod -R a+rwX /tmp/sbx-host-data
+            docker run --rm --network bridge --cap-drop ALL --cap-add NET_RAW \
+              --security-opt no-new-privileges:true --read-only \
+              --tmpfs /tmp:rw,nosuid,nodev,size=512m,mode=1777 \
+              -e HOME=/tmp --user 10001:10001 \
+              -v /tmp/sbx-host-data:/workspace -w /workspace \
+              sbx-lf bash -c 'touch /workspace/.probe && rm -f /workspace/.probe && echo WORKSPACE_WRITE_OK && curl -fsS -m 8 -o /dev/null -w "HTTP_OUT=%{http_code}\n" https://example.com' 2>&1
+            echo "RC_RUN=$?"
+            ls -la /tmp/sbx-host-data
+          fi
