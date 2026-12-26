@@ -68,7 +68,6 @@ env:
   RUOYI_SANDBOX_IMAGE: "ruoyi-sandbox:local"
   RUOYI_SANDBOX_USER: "10001:10001"
   # 默认关闭，由下方沙箱镜像构建与隔离自检通过后动态写入 true（绝不盲目开启缺工具的沙箱）
-  RUOYI_SANDBOX_ENABLED: "false"
   # 宿主工具预装与 Web 端「一键安装」：按 assets/hostenv_recipes.json 的固定配方执行
   RUOYI_ALLOW_INSTALL: "true"
   # ---- ProxyCat 代理池（出站代理；公开仓库里端口不是凭据，令牌来自 Secrets） ----
@@ -685,15 +684,24 @@ jobs:
               echo "::warning::nuclei 附加下载跳过或失败，沙箱镜像使用基础预装工具集"
             fi
             chmod -R a+rwX "${DATA_DIR}" 2>/dev/null || sudo chmod -R a+rwX "${DATA_DIR}" || true
-            if timeout 180 docker run --rm --network bridge --cap-drop ALL --cap-add NET_RAW \
-              --security-opt no-new-privileges:true --read-only \
+            SBX_TASK_DIR="${DATA_DIR}/tasks/sbx-selfcheck"
+            mkdir -p "${SBX_TASK_DIR}" && chmod 0777 "${SBX_TASK_DIR}"
+            docker network inspect ruoyi-sandbox-net >/dev/null 2>&1 || docker network create ruoyi-sandbox-net >/dev/null
+            docker rm -f ruoyi-sbx-selfcheck >/dev/null 2>&1 || true
+            if timeout 60 docker run -d --init --name ruoyi-sbx-selfcheck --network ruoyi-sandbox-net \
+              --add-host host.docker.internal:host-gateway \
+              --cap-drop ALL --cap-add NET_RAW --security-opt no-new-privileges:true --read-only \
               --tmpfs /tmp:rw,nosuid,nodev,size=512m,mode=1777 \
-              -e HOME=/tmp --user 10001:10001 \
-              -v "${DATA_DIR}:/workspace" -w /workspace \
-              "${SBX_IMAGE}" bash -c 'id -u | grep -q "^10001$" && for b in nmap sqlmap nikto gobuster chromium curl python3; do command -v "$b" >/dev/null || exit 12; done && touch /workspace/.sbx_probe && rm -f /workspace/.sbx_probe && nmap --version | head -n 1'; then
+              --tmpfs /var/tmp:rw,nosuid,nodev,size=256m,mode=1777 \
+              --tmpfs /run:rw,nosuid,nodev,size=64m,mode=755 \
+              --tmpfs /root:rw,nosuid,nodev,size=512m,mode=0700 \
+              --memory 2g --pids-limit 512 --cpus 2 --ulimit core=0 \
+              --user 10001:10001 -v "${SBX_TASK_DIR}:/workspace" -w /workspace -e HOME=/tmp \
+              "${SBX_IMAGE}" sleep infinity >/dev/null && \
+              timeout 120 docker exec -i ruoyi-sbx-selfcheck bash -lc 'set -e; id -u | grep -q "^10001$"; for b in nmap sqlmap nikto gobuster chromium curl python3 ssh sshpass ffuf; do command -v "$b" >/dev/null || exit 12; done; touch /workspace/.sbx_probe && rm -f /workspace/.sbx_probe; nmap --version | head -n 1' 2>&1 | tee /tmp/sbx-selfcheck.out; then
               SBX_OK=1
             fi
-          fi
+            docker rm -f ruoyi-sbx-selfcheck >/dev/null 2>&1 || true
           if [ "${SBX_OK}" -eq 1 ]; then
             echo "RUOYI_SANDBOX_ENABLED=true" >> "$GITHUB_ENV"
             echo "✓ 沙箱镜像构建与隔离自检通过，已启用 RUOYI_SANDBOX_ENABLED=true"
