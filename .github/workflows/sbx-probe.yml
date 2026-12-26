@@ -15,25 +15,12 @@ jobs:
         run: |
           set -e
           docker pull debian:bookworm-slim >/dev/null
-          docker run --rm debian:bookworm-slim bash -c '
-            sed -i "s/^Components:.*/Components: main contrib non-free non-free-firmware/" /etc/apt/sources.list.d/debian.sources
-            apt-get update -qq
-            apt-cache policy ffuf sshpass openssh-client nikto | grep -E "Candidate|^[a-z]"
-          '
-          python3 -c 'import socket,time
-s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(("0.0.0.0",18888)); s.listen(5)
-import threading
-def serve():
-    for _ in range(5):
-        try:
-            c,_=s.accept(); c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length:2\r\n\r\nok"); c.close()
-        except Exception: break
-t=threading.Thread(target=serve,daemon=True); t.start(); time.sleep(20)' &
+          docker run --rm debian:bookworm-slim bash -c 'sed -i "s/^Components:.*/Components: main contrib non-free non-free-firmware/" /etc/apt/sources.list.d/debian.sources && apt-get update -qq && apt-cache policy ffuf sshpass openssh-client nikto | grep -E "Candidate|^[a-z]"'
+          python3 -c "import socket; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(('0.0.0.0',18888)); s.listen(5); c1,a=s.accept(); c1.close(); c2,a=s.accept(); c2.close(); s.close()" &
           PY_PID=$!
           sleep 2
           docker network inspect ruoyi-sandbox-net >/dev/null 2>&1 || docker network create ruoyi-sandbox-net
-          for NET in bridge ruoyi-sandbox-net; do
-            docker run --rm --network "$NET" --add-host host.docker.internal:host-gateway debian:bookworm-slim bash -c 'echo -e "GET / HTTP/1.0\r\n\r" > /dev/tcp/host.docker.internal/18888 && cat /dev/tcp/host.docker.internal/18888 | head -n 1'
-            echo "NET=$NET rc=$?"
-          done
-          wait $PY_PID || true
+          docker run --rm --network bridge --add-host host.docker.internal:host-gateway debian:bookworm-slim bash -c 'exec 3<>/dev/tcp/host.docker.internal/18888 && echo BRIDGE_HOST_GW_REACH_OK'
+          docker run --rm --network ruoyi-sandbox-net --add-host host.docker.internal:host-gateway debian:bookworm-slim bash -c 'exec 3<>/dev/tcp/host.docker.internal/18888 && echo CUSTOM_NET_HOST_GW_REACH_OK'
+          kill $PY_PID 2>/dev/null || true
+          echo "PKG_AND_GATEWAY_PROBE_DONE"
