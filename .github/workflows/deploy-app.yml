@@ -670,7 +670,7 @@ jobs:
           SBX_OK=0
           mkdir -p "${DATA_DIR}"
           echo "=== 构建基础沙箱镜像（Debian + nmap/sqlmap/nikto/gobuster/chromium 等预装工具）==="
-          if docker build -f Dockerfile.sandbox -t ruoyi-sandbox:base .; then
+          if timeout 600 docker build -f Dockerfile.sandbox -t ruoyi-sandbox:base .; then
             mkdir -p /tmp/sbx-derive
             NUCLEI_URL=$(curl -fsSL -m 20 -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
               https://api.github.com/repos/projectdiscovery/nuclei/releases/latest 2>/dev/null \
@@ -702,6 +702,9 @@ jobs:
               SBX_OK=1
             fi
             docker rm -f ruoyi-sbx-selfcheck >/dev/null 2>&1 || true
+          else
+            echo "::warning::基础沙箱镜像 docker build 失败，跳过容器自检并保持沙箱关闭兜底"
+          fi
           if [ "${SBX_OK}" -eq 1 ]; then
             echo "RUOYI_SANDBOX_ENABLED=true" >> "$GITHUB_ENV"
             echo "✓ 沙箱镜像构建与隔离自检通过，已启用 RUOYI_SANDBOX_ENABLED=true"
