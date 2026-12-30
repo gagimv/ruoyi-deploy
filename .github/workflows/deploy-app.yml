@@ -769,6 +769,10 @@ jobs:
           RUOYI_ADDR: ${{ env.APP_ADDR }}
           RUOYI_AUTO_INTEL_SYNC: "true"
           RUOYI_NUCLEI_AUTO_CLONE: "true"
+          # 可选 Secret：配置后 ruoyi 自动启用 HF 持久化（亦可在系统设置中配置 biz.hf.*，随 DB 跨接棒保留）
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HUGGINGFACE_HUB_TOKEN: ${{ secrets.HF_TOKEN }}
+          RUOYI_HF_REPO_ID: ${{ secrets.RUOYI_HF_REPO_ID }}
         run: |
           set -euo pipefail
           DSN="${APP_PG_DSN:-$PG_DSN}"
@@ -1064,6 +1068,17 @@ jobs:
               echo "[$(date +%T)] 检测到 successor，退位倒计时 $((2-RETIRE_COUNT))"
               if [ "$RETIRE_COUNT" -ge 2 ]; then
                 echo "[$(date +%T)] successor 已接管，老轮退出并释放端口"
+                # 退位释放端口前：尽力把尚未同步的过程文件/证据/附件刷入 HuggingFace（未启用 HF 时接口秒回）
+                BASE_HF="http://127.0.0.1:${APP_LOCAL_PORT}"
+                HF_FLUSH_TOK=$(curl -sS -m 10 -X POST "${BASE_HF}/login" \
+                  -H 'Content-Type: application/json' \
+                  -d "{\"username\":\"${RUOYI_ADMIN_USERNAME}\",\"password\":\"${RUOYI_ADMIN_PASSWORD}\"}" 2>/dev/null | python3 -c "import json,sys;d=json.load(sys.stdin);print((d.get('data') or {}).get('token') or d.get('token') or '')" 2>/dev/null || true)
+                if [ -n "${HF_FLUSH_TOK}" ]; then
+                  curl -sS -m 90 -X POST "${BASE_HF}/business/hf-persist/sync" \
+                    -H "Authorization: Bearer ${HF_FLUSH_TOK}" -H 'Content-Type: application/json' \
+                    -d '{"force":false,"maxItems":1000}' > /tmp/hf-handoff-flush.json 2>/dev/null || true
+                  echo "[$(date +%T)] 接棒退位前 HF 持久化刷盘已完成尝试"
+                fi
                 for pf in /tmp/api.pid /tmp/web.pid /tmp/tunnel.pid /tmp/fixed-tunnel.pid /tmp/proxycat.pid /tmp/pg-access.pid; do
                   [ -f "$pf" ] && kill -TERM "$(cat "$pf" 2>/dev/null || echo 0)" 2>/dev/null || true
                 done
