@@ -787,7 +787,6 @@ jobs:
             --addr "${APP_ADDR}" \
             --pg-dsn "${DSN}" \
             --data-dir "${DATA_DIR}" \
-            --no-captcha \
             > /tmp/ruoyi-api.log 2>&1 &
           echo $! > /tmp/api.pid
           ok=0
@@ -1011,7 +1010,7 @@ jobs:
               [ -f /tmp/proxycat-disabled ] || GPROXY="http://127.0.0.1:${PROXYCAT_LOCAL_PORT}"
               RUOYI_PG_DSN="${DSN}" RUOYI_GLOBAL_PROXY="${GPROXY}" RUOYI_ADDR="${APP_ADDR}" RUOYI_AUTO_INTEL_SYNC=true RUOYI_NUCLEI_AUTO_CLONE=true \
                 nohup ./target/release/ruoyi serve --addr "${APP_ADDR}" --pg-dsn "${DSN}" \
-                  --data-dir "${DATA_DIR}" --no-captcha >> /tmp/ruoyi-api.log 2>&1 &
+                  --data-dir "${DATA_DIR}" >> /tmp/ruoyi-api.log 2>&1 &
               echo $! > /tmp/api.pid
             fi
             # PG 自愈
