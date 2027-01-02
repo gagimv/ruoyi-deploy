@@ -61,6 +61,7 @@ env:
   # ---- 持久化密钥（仓库 Secrets，自动打码）与严格运行参数 ----
   RUOYI_JWT_SECRET: ${{ secrets.RUOYI_JWT_SECRET }}
   RUOYI_DATA_KEY: ${{ secrets.RUOYI_DATA_KEY }}
+  RUOYIS_MASTER_KEY_B64: ${{ secrets.RUOYIS_MASTER_KEY_B64 }}
   # 同源严格 CORS（空值=不放开跨源预检；前端统一经 dev-server /api 反代，禁止生产使用 *）
   RUOYI_CORS_ORIGINS: ""
   # 部署形态标记：Runner + Quick Tunnel 无公网裸端口入站（供监听器/OAST 能力边界判断）
@@ -98,10 +99,15 @@ jobs:
           ssh-key: ${{ secrets.RUOYI_DEPLOY_KEY }}
           persist-credentials: false
 
-      - name: Setup Rust 1.100.1
+      - name: Setup Rust 1.101.0
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.1
+          toolchain: 1.101.0
+
+      - name: Install BoringSSL build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build perl libclang-dev build-essential clang pkg-config
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
